@@ -2,7 +2,9 @@
 - fpc trunk(3.3.1)
 - lazarus 4.8
 
-将lcl拷贝到lazarus目录就可以
+## 自带拼音和五笔(含混拼)输入法
+
+## 将lcl拷贝到lazarus目录就可以
 
 下面的截图是在树莓派4 Raspberry Pi OS Lite无桌面的环境运行的效果：
 <img width="2059" height="1556" alt="ED478A97E4A461BA9F696DB60995BCB2" src="https://github.com/user-attachments/assets/b4be8649-edb4-446c-993d-e33aa5fe4683" />
