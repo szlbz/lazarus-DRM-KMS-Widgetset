@@ -1,0 +1,329 @@
+{ Local modifications by Qiufeng, DRM/KMS Widgetset Maintainer (QQ: 315795176),
+  2026-12-01. Upstream original copyright stays with its respective authors.
+  See docs/04-Source-Provenance-and-Acknowledgment.md. }
+{
+ /***************************************************************************
+                CustomDrawnInt.pas -  CustomDrawn Interface Object
+                             -------------------
+
+ ***************************************************************************/
+
+ *****************************************************************************
+  This file is part of the Lazarus Component Library (LCL)
+
+  See the file COPYING.modifiedLGPL.txt, included in this distribution,
+  for details about the license.
+ *****************************************************************************
+}
+
+unit CustomDrawnInt;
+
+{$mode objfpc}{$H+}
+
+{$I customdrawndefines.inc}
+
+interface
+
+uses
+  // RTL
+  Types, Classes, SysUtils, Math,
+  fpimage, fpcanvas, fpimgcanv, ctypes, dateutils,
+  // XML
+  XMLRead, Dom,
+  // Platform specific: the DRM/KMS backend talks to the kernel directly
+  BaseUnix, Unix, Linux, Syscall, Process,
+  drmkmscore, drmkmsinput, drmkmsime, customdrawn_drmkmsproc,
+  // LazUtils
+  LazFileUtils, lazutf8,
+  // LazFreeType
+  LazFreeTypeIntfDrawer, LazFreeType, EasyLazFreeType, IniFiles,
+  // Widgetset
+  customdrawnproc, customdrawnthemes,
+  // LCL
+  customdrawn_common, customdrawncontrols, customdrawndrawers,
+  lazcanvas, lazregions, lazdeviceapis,
+  LCLPlatformDef, InterfaceBase, Themes, Dialogs, Buttons,
+  Controls, StdCtrls, ComCtrls, Forms, lclproc, IntfGraphics, GraphType,
+  LCLType, LMessages, Graphics, LCLStrConsts, Menus, LazLoggerBase;
+
+type
+  // Return true to disable the form background drawing
+  TDisableFormBackgroundDrawingProc = function (AForm: TCustomForm): Boolean of object;
+
+  { TLazCDCustomFont }
+
+  TLazCDCustomFont = class(TFPCustomFont)
+  public
+    {$ifndef CD_UseNativeText}
+    FTFont: TFreeTypeFont;
+    {$endif}
+    constructor Create; override;
+    destructor Destroy; override;
+  end;
+
+  { TCDWidgetSet }
+
+  TCDWidgetSet = class(TWidgetSet)
+  private
+    FTerminating: Boolean;
+
+    // Clipboard support
+    FClipBoardFormats: TStringList;
+  public
+    FWindowList:      TFPList;          { TDRMWindowInfo, bottom -> top }
+    FTimerList:       TFPList;          { TDRMTimer }
+    FPointerFocus:    TDRMWindowInfo;
+    FKeyboardFocus:   TDRMWindowInfo;
+    FPointerX:        LongInt;
+    FPointerY:        LongInt;
+    { Last caret anchor of the IME candidate strip. Clicking the strip can
+      move LCL focus off the text control; without a cached anchor the strip
+      falls back to the pointer and follows the mouse around the screen. }
+    FLastIMEAnchor:   TPoint;
+    FLastIMEAnchorValid: Boolean;
+    FShiftHeld:       Boolean;
+    FCtrlHeld:        Boolean;
+    FAltHeld:         Boolean;
+    FCapsLocked:      Boolean;
+    FNumLocked:       Boolean;
+    { Active mouse grab: move or resize the window under the pointer. }
+    FDragWI:          TDRMWindowInfo;
+    FDragMode:        Integer;          { 0 none, 1 move, 2 resize }
+    FDragOffsetX:     LongInt;
+    FDragOffsetY:     LongInt;
+    FNeedRepaint:     Boolean;
+    { Reused container for submenus opened from the self-drawn menu bar.
+      Kept alive across clicks: the popup form holds a reference while it
+      is on screen, so freeing it on the next click would leave a dangling
+      menu.  Entries are rebuilt in place instead. }
+    FMenuPopup:       TPopupMenu;
+    { The top-level TMenuItem whose drop-down is currently open; lets a
+      second click on the same entry toggle it closed. }
+    FMenuPopupOpenFor: Pointer;
+    { Set when a press was swallowed by the pop-up dismissal logic, so the
+      matching release is swallowed too and cannot act on whatever control
+      now sits under the pointer. }
+    FPopupSuppressUp: Boolean;
+    { Taskbar entries for minimised windows, rebuilt every composition.
+      Kept as Pointer to avoid a type dependency on TDRMWindowInfo. }
+    FTaskRects:       array of TRect;
+    FTaskWIs:         array of Pointer;
+    procedure DRPaintAllPending;
+    procedure DRDrawWindow(WI: TDRMWindowInfo);
+    { Self-drawn TMainMenu strip.  A framebuffer backend has no window
+      manager and no native menu bar, so the top-level items are painted
+      under the caption strip and a click opens the corresponding submenu
+      through the ordinary TPopupMenu path. }
+    procedure DRUpdateMenuGeometry(WI: TDRMWindowInfo);
+    procedure DRDrawMenuBar(WI: TDRMWindowInfo; AStripTop: LongInt);
+    function  DRMenuBarItemAt(WI: TDRMWindowInfo; X, Y: LongInt): Integer;
+    procedure DRPopupSubMenu(AMenuItem: TMenuItem; X, Y: LongInt);
+    procedure DRMenuForwardClick(Sender: TObject);
+    { Pop-up windows (menu drop-downs, combobox lists) are TCDPopUpMenuForm
+      instances created by TCDWSPopupMenu.Popup; the class lives in the
+      implementation of CustomDrawnWSMenus, so they are recognised here by
+      class name.  They are modal by convention: any click outside one
+      closes it, a click on another menu entry switches, and moving or
+      closing the owner window must not leave them floating. }
+    function  DRPopupsOpen: Boolean;
+    function  DRPopupWindowAt(X, Y: LongInt): TDRMWindowInfo;
+    procedure DRClosePopups;
+    procedure DRComposeAndPresent;
+    function  DRFindFormWindowInfo(LCLCtrl: TWinControl): TDRMWindowInfo;
+    function  DRWindowAt(X, Y: LongInt): TDRMWindowInfo;
+    function  DRResizeEdgesAt(WI: TDRMWindowInfo; X, Y: LongInt): LongWord;
+    function  DRCurrentShiftState: TShiftState;
+    procedure DRHandleInput;
+    procedure DRHandleMouseButton(Code: LongWord; Value: LongInt);
+    procedure DRRaiseWindow(WI: TDRMWindowInfo);
+    { The window that must stay above every other one: a menu / combobox
+      pop-up (bsNone) or the modal form.  Both own the input while they are
+      up, so compositing them in list order put them behind their owner as
+      soon as that owner was clicked. }
+    function  DRTopMostWindow: TDRMWindowInfo;
+    procedure DRDrawIME;
+    function  DRIMEAnchor(out P: TPoint): Boolean;
+    function  DRIMETextInput(AControl: TWinControl): Boolean;
+    function  DRFindFocusedTextInput(AControl: TWinControl): TWinControl;
+    function  DRIMECaretBefore(AControl: TWinControl; out AText: string;
+      out ARow: Integer): Boolean;
+    procedure DRSendUTF8(WI: TDRMWindowInfo; const S: string);
+    function  DRTextPixels(const S: string; AAsciiW, ACjkW: LongInt): LongInt;
+  // For generic methods added in customdrawn
+  // They are used internally in LCL-CustomDrawn, LCL app should not use them
+  public
+    {$ifndef CD_UseNativeText}
+    // Font Path List
+    FFontPaths: TstringList;
+    FFontList: THashedStringList;
+    // default fonts availability
+    LiberationFont: Boolean;
+    LuxiFont: Boolean;
+    {$endif}
+    // Stock objects
+    FStockBlackBrush: TFPCustomBrush;
+    FStockDKGrayBrush: TFPCustomBrush;
+    FStockGrayBrush: TFPCustomBrush;
+    FStockLtGrayBrush: TFPCustomBrush;
+    FStockNullBrush: TFPCustomBrush;
+    FStockWhiteBrush: TFPCustomBrush;
+
+    FStockBlackPen: TFPCustomPen;
+    FStockNullPen: TFPCustomPen;
+    FStockWhitePen: TFPCustomPen;
+
+    DefaultFontSize: Integer;
+    FDefaultGUIFont: TFPCustomFont;
+    //
+    AccumulatedStr: string;
+    // The currently focused control
+    FocusedControl: TWinControl;
+    FocusedIntfControl: TWinControl;
+    // Default Fonts
+    DefaultFont: TFPCustomFont;
+    DefaultFontAndroidSize: Integer;
+    // Mobile emulator and mobile mode
+    MobileMainForm: TLCLHandle;
+    // For unusual implementations of DebugLn/DebugOut
+    procedure AccumulatingDebugOut(ASender: TObject; AStr: string; var AHandled: Boolean;
+      Target: TLazLoggerWriteTarget; Data: Pointer);
+    //
+    procedure CDSetFocusToControl(ALCLControl, AIntfControl: TWinControl);
+  //
+  protected
+    function CreateThemeServices: TThemeServices; override;
+    function GetAppHandle: TLCLHandle; override; //BackendSpecific
+    //procedure SetAppHandle(const AValue: TLCLHandle); override;
+    //
+    procedure BackendCreate;
+    procedure BackendDestroy;
+    //
+    procedure GenericAppInit;
+  public
+    // ScreenDC and Image for doing Canvas operations outside the Paint event
+    // and also for text drawing operations
+    ScreenDC: TLazCanvas;
+    ScreenBitmapRawImage: TRawImage;
+    ScreenBitmapHeight: Integer;
+    ScreenBitmapWidth: Integer;
+    ScreenImage: TLazIntfImage;
+    ScreenFormat: TLazCanvasImageFormat;
+
+    // Android Activity callbacks
+    ActivityOnCreate: TProcedure;
+    ActivityClassName: string;
+
+    constructor Create; override;
+    destructor Destroy; override;
+
+    function LCLPlatform: TLCLPlatform; override;
+    function GetLCLCapability(ACapability: TLCLCapability): PtrUInt; override;
+
+    { Initialize the API }
+    procedure AppInit(var ScreenInfo: TScreenInfo); override;
+    procedure AppRun(const ALoop: TApplicationMainLoop); override;
+    procedure AppWaitMessage; override;
+    procedure AppProcessMessages; override;
+    procedure AppTerminate; override;
+    procedure AppMinimize; override;
+    procedure AppRestore; override;
+    procedure AppBringToFront; override;
+    procedure AppSetIcon(const Small, Big: HICON); override;
+    procedure AppSetTitle(const ATitle: string); override;
+    procedure AppSetVisible(const AVisible: Boolean); override;
+    function AppRemoveStayOnTopFlags(const ASystemTopAlso: Boolean = False): Boolean; override;
+    function AppRestoreStayOnTopFlags(const ASystemTopAlso: Boolean = False): Boolean; override;
+    procedure AppSetMainFormOnTaskBar(const DoSet: Boolean); override;
+
+    //function  InitStockFont(AFont: TObject; AStockFont: TStockFont): Boolean; override;
+
+    procedure DCSetPixel(CanvasHandle: HDC; X, Y: integer; AColor: TGraphicsColor); override;
+    function  DCGetPixel(CanvasHandle: HDC; X, Y: integer): TGraphicsColor; override;
+    procedure DCRedraw(CanvasHandle: HDC); override;
+    procedure DCSetAntialiasing(CanvasHandle: HDC; AEnabled: Boolean); override;
+    procedure SetDesigning(AComponent: TComponent); override;
+
+    // create and destroy
+    function CreateTimer(Interval: integer; TimerFunc: TWSTimerProc): TLCLHandle; override;
+    function DestroyTimer(TimerHandle: TLCLHandle): boolean; override;
+
+    {$I customdrawnwinapih.inc}
+    {$I customdrawnlclintfh.inc}
+  public
+    { Variables to be set by the user }
+
+    // This callback might be set to provide a routine which will select for
+    // which forms the drawing of the background should be disabled
+    // This is provided for speeding up the drawing
+    //
+    // Only use it if you are 100% sure that you are filling the entire buffer
+    // in the form paint event. Note that the form might sometimes be smaller
+    // then the buffer in Android so fill the entire Canvas area, not only the form size
+    DisableFormBackgroundDrawingProc: TDisableFormBackgroundDrawingProc;
+  end;
+
+var
+  CDWidgetSet: TCDWidgetSet absolute WidgetSet;
+
+{ Defined in customdrawnwinapi_drmkms.inc }
+function CDWLFindAsciiFontPath: string;
+function CDWLGetAsciiFont: TFreeTypeFont;
+function CDWLGetAsciiFontFor(APointSize: Integer): TFreeTypeFont;
+function CDWLFontIsCJKFirst(AFont: TFreeTypeFont): Boolean;
+procedure CDWLDrawTextRuns(ADrawer: TIntfFreeTypeDrawer; X, Y: Single;
+  const S: string; AMainFont, AAsciiFont: TFreeTypeFont;
+  AColor: TFPColor; ASplitLatin: Boolean);
+function CDWLTextWidth(AFont: TFreeTypeFont; const S: string): Single;
+function CDWLTextWidthOf(const AFontPath: string; APointSize: Integer;
+  const S: string): LongInt;
+function CDWLFontAscentOf(const AFontPath: string; APointSize: Integer): Integer;
+procedure WLDualTextOut(ACanvas: TLazCanvas; X, Y: Integer;
+  const S: string; const AMainFontPath: string; APointSize: Integer;
+  AColor: TFPColor);
+
+function CDMessageBoxFunction(Text, Caption : PChar; Flags : Longint) : Integer;
+
+implementation
+
+uses
+  WsControls, lclintf,
+  CustomDrawnWSFactory,
+  CustomDrawnWSForms,
+  customdrawnprivate,
+  LCLMessageGlue;
+
+{ TLazCDCustomFont }
+
+constructor TLazCDCustomFont.Create;
+begin
+  inherited Create;
+  {$ifndef CD_UseNativeText}
+  FTFont := TFreeTypeFont.Create;
+  {$endif}
+end;
+
+destructor TLazCDCustomFont.Destroy;
+begin
+  {$ifndef CD_UseNativeText}
+  FTFont.Free;
+  {$endif}
+  inherited Destroy;
+end;
+
+{$I customdrawnobject.inc}
+
+{$I customdrawnwinapi.inc}
+{$I customdrawnlclintf.inc}
+
+{ Backend implementation: the DRM/KMS branches only. }
+{$I customdrawnobject_drmkms.inc}
+{$I customdrawnwinapi_drmkms.inc}
+{$I customdrawnlclintf_drmkms.inc}
+
+initialization
+  { CustomDrawnProc cannot use this unit directly (it is already used by it),
+    so install the dual-font text callback from this side instead. }
+  CDWLTextOutProc := @CDWLTextOut;
+  CDWLCaptionMiddleProc := @CDWLCaptionMiddle;
+
+end.

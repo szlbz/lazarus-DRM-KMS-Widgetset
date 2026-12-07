@@ -1,0 +1,606 @@
+{ Local modifications by Qiufeng, DRM/KMS Widgetset Maintainer (QQ: 315795176),
+  2026-12-01. Upstream original copyright stays with its respective authors.
+  See docs/04-Source-Provenance-and-Acknowledgment.md. }
+unit drmkmscore;
+
+{ Minimal DRM/KMS output backend for the LCL CustomDrawn drmkms widgetset.
+
+  Design goal: zero external library dependencies.  Everything below is
+  plain Linux ioctl + mmap against /dev/dri/cardN.  No libdrm, no EGL,
+  no X11, no Wayland.
+
+  Presentation uses two dumb buffers and legacy SETCRTC to swap the
+  front buffer.  SETCRTC is synchronous, so no DRM event/page-flip
+  bookkeeping is required; the cost is one mode-set ioctl per frame,
+  which is acceptable for a software-rendered UI. }
+
+{$mode objfpc}{$H+}
+{$packrecords c}
+
+interface
+
+uses
+  SysUtils, Classes, ctypes, BaseUnix, Unix, Linux, Syscall;
+
+const
+  DRM_FORMAT_XRGB8888 = $34325258;  { fourcc 'XR24' }
+
+  DRM_MODE_CONNECTED      = 1;
+  DRM_MODE_DISCONNECTED   = 2;
+  { DRM_MODE_TYPE_PREFERRED lives in drm_mode_modeinfo.Type, not Flags. }
+  DRM_MODE_PREFERRED      = 1 shl 3;
+
+  { Syscall numbers come from the FPC RTL, which provides the correct
+    values for every supported Linux CPU (native on x86_64, asm-generic
+    on aarch64 / riscv64 / loongarch64).  No per-CPU hardcoding. }
+
+type
+  { Must match struct drm_mode_modeinfo in include/uapi/drm/drm_mode.h:
+    68 bytes with C alignment on both 32-bit and 64-bit targets. }
+  TDRMModeInfo = record
+    Clock: cuint32;
+    HDisplay, HSStart, HSEnd, HTotal, HSkew: cuint16;
+    VDisplay, VSStart, VSEnd, VTotal, VScan: cuint16;
+    VRefresh: cuint32;
+    Flags, ModeType: cuint32;
+    Name: array[0..31] of AnsiChar;
+  end;
+
+  TDRMCardRes = record
+    FbIdPtr, CrtcIdPtr, ConnectorIdPtr, EncoderIdPtr: PtrUInt;
+    CountFbs, CountCrtcs, CountConnectors, CountEncoders: cuint32;
+    MinWidth, MaxWidth, MinHeight, MaxHeight: cuint32;
+  end;
+
+  TDRMEncoder = record
+    EncoderId, EncoderType, CrtcId: cuint32;
+    PossibleCrtcs, PossibleClones: cuint32;
+  end;
+
+  TDRMConnector = record
+    EncodersPtr, ModesPtr, PropsPtr, PropValuesPtr: PtrUInt;
+    CountModes, CountProps, CountEncoders: cuint32;
+    EncoderId, ConnectorId, ConnectorType, ConnectorTypeId: cuint32;
+    Connection, MmWidth, MmHeight, Subpixel: cuint32;
+    Pad: cuint32;
+  end;
+
+  TDRMCrtc = record
+    SetConnectorsPtr: PtrUInt;
+    CountConnectors: cuint32;
+    CrtcId, FbId, X, Y, GammaSize, ModeValid: cuint32;
+    Mode: TDRMModeInfo;
+  end;
+
+  { struct drm_mode_create_dumb: handle and pitch are __u32, size is __u64. }
+  TDRMCreateDumb = record
+    Height, Width, Bpp, Flags: cuint32;
+    Handle, Pitch: cuint32;
+    Size: cuint64;
+  end;
+
+  TDRMMapDumb = record
+    Handle, Pad: cuint32;
+    Offset: cuint64;
+  end;
+
+  { struct drm_version: three ints, then len/pointer pairs. }
+  TDRMVersion = record
+    VersionMajor, VersionMinor, VersionPatchLevel: cint;
+    NameLen: cint;
+    Name: PAnsiChar;
+    DateLen: cint;
+    Date: PAnsiChar;
+    DescLen: cint;
+    Desc: PAnsiChar;
+  end;
+
+  TDRMDestroyDumb = record
+    Handle: cuint32;
+  end;
+
+  TDRMFbCmd = record
+    FbId, Width, Height, Pitch, Bpp, Depth, Handle: cuint32;
+  end;
+
+const
+  { Linux _IOC is not spelled the same way on every architecture: asm-generic
+    (x86, arm, arm64, riscv, loongarch, s390) uses 2 direction bits at bit 30
+    with NONE=0 / WRITE=1 / READ=2, while mips and powerpc use 3 bits at bit 29
+    with NONE=1 / WRITE=4 / READ=2.  For the _IOWR requests below both spellings
+    happen to produce the same number (3 shl 30 = 6 shl 29 = $C0000000), so the
+    encoding is written out per platform instead of hard-coding the shift: it
+    keeps the derivation checkable against <asm/ioctl.h> and stays correct if a
+    read-only or write-only request is ever added. }
+  {$if defined(CPUMIPS) or defined(CPUMIPS64) or defined(CPUPOWERPC) or defined(CPUPOWERPC64)}
+  DRM_IOC_READWRITE = 6;  { _IOC_READ or _IOC_WRITE }
+  DRM_IOC_DIRSHIFT  = 29;
+  {$else}
+  DRM_IOC_READWRITE = 3;
+  DRM_IOC_DIRSHIFT  = 30;
+  {$endif}
+
+  { _IOWR('d', nr, size) -- size must match the C ABI of the record above. }
+  DRM_IOCTL_GETRESOURCES = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMCardRes) shl 16) or
+                           (Ord('d') shl 8) or $A0;
+  DRM_IOCTL_GETCRTC      = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMCrtc) shl 16) or
+                           (Ord('d') shl 8) or $A1;
+  DRM_IOCTL_SETCRTC      = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMCrtc) shl 16) or
+                           (Ord('d') shl 8) or $A2;
+  DRM_IOCTL_GETENCODER   = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMEncoder) shl 16) or
+                           (Ord('d') shl 8) or $A6;
+  DRM_IOCTL_GETCONNECTOR = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMConnector) shl 16) or
+                           (Ord('d') shl 8) or $A7;
+  DRM_IOCTL_ADDFB        = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMFbCmd) shl 16) or
+                           (Ord('d') shl 8) or $AE;
+  DRM_IOCTL_RMFB         = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(cuint32) shl 16) or
+                           (Ord('d') shl 8) or $AF;
+  DRM_IOCTL_CREATE_DUMB  = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMCreateDumb) shl 16) or
+                           (Ord('d') shl 8) or $B2;
+  DRM_IOCTL_MAP_DUMB     = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMMapDumb) shl 16) or
+                           (Ord('d') shl 8) or $B3;
+  DRM_IOCTL_DESTROY_DUMB = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMDestroyDumb) shl 16) or
+                           (Ord('d') shl 8) or $B4;
+  { _IOWR('d', 0x00, struct drm_version) }
+  DRM_IOCTL_VERSION      = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMVersion) shl 16) or
+                           (Ord('d') shl 8) or $00;
+  { _IO('d', 0x1e) -- set DRM master }
+  DRM_IOCTL_SETMASTER    = (Ord('d') shl 8) or $1E;
+  DRM_IOCTL_DROPMASTER   = (Ord('d') shl 8) or $1F;
+
+type
+  TDRMDevice = class
+  private
+    FDevicePath: string;
+    FWidth, FHeight, FPitch: LongInt;
+    FCrtcId, FConnectorId: cuint32;
+    FMode: TDRMModeInfo;
+    FHandles: array[0..1] of cuint32;
+    FFbIds: array[0..1] of cuint32;
+    FMaps: array[0..1] of PByte;
+    FMapSizes: array[0..1] of PtrUInt;
+    FFront: Integer;
+    function Ioctl(Request: cuint32; Data: Pointer): Integer;
+    function OpenCard: Boolean;
+    procedure CloseCard;
+    function FindMode: Boolean;
+    function CreateBuffers: Boolean;
+    procedure DestroyBuffers;
+  public
+    Fd: cint;
+    constructor Create;
+    destructor Destroy; override;
+
+    { Initialise DRM, pick a connected connector and set its preferred mode.
+      Returns False when no usable KMS device is present. }
+    function Initialise: Boolean;
+
+    { Copy a 32-bit XRGB8888 image into the back buffer and switch to it.
+      SrcPitch is the source row stride in bytes. }
+    procedure Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
+
+    property Width: LongInt read FWidth;
+    property Height: LongInt read FHeight;
+    property Pitch: LongInt read FPitch;
+    property DevicePath: string read FDevicePath;
+  end;
+
+var
+  DRM: TDRMDevice = nil;
+
+function DRMActive: Boolean;
+
+implementation
+
+function DRMIoctlCall(Fd: cint; Request: cuint32; Data: Pointer): cint; inline;
+begin
+  Result := cint(do_syscall(syscall_nr_ioctl, TSysParam(Fd),
+    TSysParam(Request), TSysParam(Data)));
+end;
+
+function DRMMMap(Size: PtrUInt; Fd: cint; Offset: cuint64): Pointer;
+begin
+  Result := Pointer(PtrUInt(do_syscall(syscall_nr_mmap,
+    TSysParam(nil), TSysParam(Size),
+    TSysParam(3),  { PROT_READ or PROT_WRITE }
+    TSysParam(1),  { MAP_SHARED }
+    TSysParam(Fd), TSysParam(Offset))));
+end;
+
+procedure DRMMUnmap(P: Pointer; Size: PtrUInt);
+begin
+  if (P = nil) or (Size = 0) then Exit;
+  do_syscall(syscall_nr_munmap, TSysParam(P), TSysParam(Size));
+end;
+
+{ Kernel driver name behind the DRM fd (vc4, simpledrm, vgem, ...), or ''
+  when the ioctl fails. Two-step drm_version: the first call with nil
+  buffers only fills in the lengths; the kernel writes a field only when
+  its pointer is non-NULL, so leaving date/desc as nil is safe. }
+function DRMVersionName(Fd: cint): string;
+var
+  V: TDRMVersion;
+  Buf: PAnsiChar;
+begin
+  Result := '';
+  FillChar(V, SizeOf(V), 0);
+  if DRMIoctlCall(Fd, DRM_IOCTL_VERSION, @V) < 0 then Exit;
+  if V.NameLen <= 0 then Exit;
+  Buf := GetMem(V.NameLen + 1);
+  try
+    FillChar(Buf^, V.NameLen + 1, 0);
+    V.Name := Buf;
+    if DRMIoctlCall(Fd, DRM_IOCTL_VERSION, @V) < 0 then Exit;
+    Result := PAnsiChar(Buf);
+  finally
+    FreeMem(Buf);
+  end;
+end;
+
+constructor TDRMDevice.Create;
+begin
+  inherited Create;
+  Fd := -1;
+  FFront := 0;
+end;
+
+destructor TDRMDevice.Destroy;
+begin
+  CloseCard;
+  inherited Destroy;
+end;
+
+function TDRMDevice.Ioctl(Request: cuint32; Data: Pointer): Integer;
+begin
+  Result := DRMIoctlCall(Fd, Request, Data);
+end;
+
+function TDRMDevice.OpenCard: Boolean;
+var
+  I: Integer;
+  Path, Drv: string;
+  Res: TDRMCardRes;
+  Err: LongInt;
+begin
+  Result := False;
+  for I := 0 to 15 do
+  begin
+    Path := '/dev/dri/card' + IntToStr(I);
+    Fd := FpOpen(Path, O_RDWR or $80000 { O_CLOEXEC });
+    if Fd >= 0 then
+    begin
+      { Not every /dev/dri/cardN is a KMS device: render-only drivers
+        (vgem on Raspberry Pi OS, some USB display adapters) also register
+        primary nodes but reject every MODE_* ioctl with EOPNOTSUPP (95).
+        Probe with GETRESOURCES -- it needs no master or auth -- and keep
+        scanning when the card does not answer like a modeset driver.
+        DRM_IOCTL_VERSION works on every DRM driver, so print the kernel
+        driver name either way: it makes the diagnosis visible on site. }
+      Drv := DRMVersionName(Fd);
+      if Drv = '' then Drv := 'unknown';
+      FillChar(Res, SizeOf(Res), 0);
+      if DRMIoctlCall(Fd, DRM_IOCTL_GETRESOURCES, @Res) >= 0 then
+      begin
+        WriteLn(StdErr, 'DRM: using ', Path, ' (', Drv, ')');
+        FDevicePath := Path;
+        Result := True;
+        Exit;
+      end;
+      Err := fpgeterrno;
+      WriteLn(StdErr, 'DRM: ', Path, ' (', Drv,
+        ') is not a KMS device (GETRESOURCES errno=', Err, '), trying next');
+      FpClose(Fd);
+      Fd := -1;
+    end;
+  end;
+end;
+
+procedure TDRMDevice.CloseCard;
+begin
+  DestroyBuffers;
+  if Fd >= 0 then
+  begin
+    DRMIoctlCall(Fd, DRM_IOCTL_DROPMASTER, nil);
+    FpClose(Fd);
+    Fd := -1;
+  end;
+end;
+
+function TDRMDevice.FindMode: Boolean;
+var
+  Res: TDRMCardRes;
+  Conn: TDRMConnector;
+  Enc: TDRMEncoder;
+  Crtc: TDRMCrtc;
+  ConnIds, EncIds, CrtcIds, ConnEncIds: array of cuint32;
+  Modes: array of TDRMModeInfo;
+  I, J, K: Integer;
+  BestIndex, BestArea: Integer;
+  Area: Int64;
+begin
+  Result := False;
+  FillChar(Res, SizeOf(Res), 0);
+  if Ioctl(DRM_IOCTL_GETRESOURCES, @Res) < 0 then
+  begin
+    WriteLn(StdErr, 'DRM: ', FDevicePath,
+      ' GETRESOURCES(1) failed errno=', fpgeterrno);
+    Exit;
+  end;
+  if (Res.CountConnectors = 0) or (Res.CountCrtcs = 0) then Exit;
+
+  SetLength(ConnIds, Res.CountConnectors);
+  SetLength(EncIds, Res.CountEncoders);
+  SetLength(CrtcIds, Res.CountCrtcs);
+  Res.ConnectorIdPtr := PtrUInt(@ConnIds[0]);
+  Res.EncoderIdPtr := PtrUInt(@EncIds[0]);
+  Res.CrtcIdPtr := PtrUInt(@CrtcIds[0]);
+  if Ioctl(DRM_IOCTL_GETRESOURCES, @Res) < 0 then
+  begin
+    WriteLn(StdErr, 'DRM: ', FDevicePath,
+      ' GETRESOURCES(2) failed errno=', fpgeterrno);
+    Exit;
+  end;
+
+  BestIndex := -1;
+  BestArea := 0;
+  for I := 0 to Res.CountConnectors - 1 do
+  begin
+    FillChar(Conn, SizeOf(Conn), 0);
+    Conn.ConnectorId := ConnIds[I];
+    if Ioctl(DRM_IOCTL_GETCONNECTOR, @Conn) < 0 then
+    begin
+      WriteLn(StdErr, 'DRM: GETCONNECTOR id=', Conn.ConnectorId,
+        ' failed errno=', fpgeterrno);
+      Continue;
+    end;
+    if Conn.Connection <> DRM_MODE_CONNECTED then Continue;
+    if (Conn.CountModes = 0) or (Conn.CountEncoders = 0) then Continue;
+    { Props are not needed; a stale CountProps with NULL pointers makes
+      the kernel write to address 0 (EFAULT) on the second ioctl. }
+    Conn.CountProps := 0;
+    Conn.PropsPtr := 0;
+    Conn.PropValuesPtr := 0;
+    SetLength(Modes, Conn.CountModes);
+    Conn.ModesPtr := PtrUInt(@Modes[0]);
+    SetLength(ConnEncIds, Conn.CountEncoders);
+    Conn.EncodersPtr := PtrUInt(@ConnEncIds[0]);
+    if Ioctl(DRM_IOCTL_GETCONNECTOR, @Conn) < 0 then
+    begin
+      WriteLn(StdErr, 'DRM: GETCONNECTOR(2) failed errno=', fpgeterrno);
+      Continue;
+    end;
+
+    for J := 0 to Conn.CountModes - 1 do
+    begin
+      Area := Int64(Modes[J].HDisplay) * Modes[J].VDisplay;
+      if ((Modes[J].ModeType and DRM_MODE_PREFERRED) <> 0) or
+         (Area > BestArea) then
+      begin
+        BestArea := Area;
+        BestIndex := J;
+        FConnectorId := Conn.ConnectorId;
+        if (Modes[J].ModeType and DRM_MODE_PREFERRED) <> 0 then Break;
+        { keep looking for a preferred mode on this connector }
+      end;
+    end;
+    if (BestIndex >= 0) and
+       ((Modes[BestIndex].ModeType and DRM_MODE_PREFERRED) <> 0) then
+    begin
+      { Resolve the CRTC attached to one of this connector's encoders. }
+      for K := 0 to Conn.CountEncoders - 1 do
+      begin
+        FillChar(Enc, SizeOf(Enc), 0);
+        if Conn.EncodersPtr = 0 then Break;
+        Enc.EncoderId := PCuint32(PtrUInt(Conn.EncodersPtr) + PtrUInt(K) * 4)^;
+        if Ioctl(DRM_IOCTL_GETENCODER, @Enc) < 0 then
+        begin
+          WriteLn(StdErr, 'DRM: GETENCODER failed errno=', fpgeterrno);
+          Continue;
+        end;
+        { Virtual GPUs (vmwgfx / virtio-gpu) may leave encoder.crtc_id at 0
+          because CRTC binding is done through atomic properties.  Fall back
+          to the first CRTC reported by GETRESOURCES for legacy SETCRTC. }
+        if Enc.CrtcId <> 0 then
+          FCrtcId := Enc.CrtcId
+        else if Length(CrtcIds) > 0 then
+          FCrtcId := CrtcIds[0];
+        if FCrtcId <> 0 then
+        begin
+          FWidth := Modes[BestIndex].HDisplay;
+          FHeight := Modes[BestIndex].VDisplay;
+          FMode := Modes[BestIndex];
+          Result := True;
+          Exit;
+        end;
+      end;
+    end;
+  end;
+end;
+
+function TDRMDevice.CreateBuffers: Boolean;
+var
+  Dumb: TDRMCreateDumb;
+  Map: TDRMMapDumb;
+  DD: TDRMDestroyDumb;
+  Fb: TDRMFbCmd;
+  FbId: cuint32;
+  I: Integer;
+begin
+  Result := False;
+  FillChar(Dumb, SizeOf(Dumb), 0);
+  Dumb.Width := FWidth;
+  Dumb.Height := FHeight;
+  Dumb.Bpp := 32;
+  if Ioctl(DRM_IOCTL_CREATE_DUMB, @Dumb) < 0 then
+  begin
+    WriteLn(StdErr, 'DRM: CREATE_DUMB failed errno=', fpgeterrno,
+      ' reqsize=', SizeOf(Dumb));
+    Exit;
+  end;
+  FPitch := Dumb.Pitch;
+
+  for I := 0 to 1 do
+  begin
+    if I > 0 then
+    begin
+      FillChar(Dumb, SizeOf(Dumb), 0);
+      Dumb.Width := FWidth;
+      Dumb.Height := FHeight;
+      Dumb.Bpp := 32;
+      if Ioctl(DRM_IOCTL_CREATE_DUMB, @Dumb) < 0 then Break;
+    end;
+    FHandles[I] := cuint32(Dumb.Handle);
+
+    FillChar(Map, SizeOf(Map), 0);
+    Map.Handle := FHandles[I];
+    if Ioctl(DRM_IOCTL_MAP_DUMB, @Map) < 0 then
+    begin
+      WriteLn(StdErr, 'DRM: MAP_DUMB failed errno=', fpgeterrno);
+      Break;
+    end;
+    FMaps[I] := DRMMMap(Dumb.Size, Fd, Map.Offset);
+    if (FMaps[I] = nil) or (PtrUInt(FMaps[I]) = PtrUInt(-1)) then
+    begin
+      WriteLn(StdErr, 'DRM: mmap failed errno=', fpgeterrno);
+      FMaps[I] := nil;
+      Break;
+    end;
+    FMapSizes[I] := Dumb.Size;
+
+    FillChar(Fb, SizeOf(Fb), 0);
+    Fb.Width := FWidth;
+    Fb.Height := FHeight;
+    Fb.Pitch := FPitch;
+    Fb.Bpp := 32;
+    Fb.Depth := 24;
+    Fb.Handle := FHandles[I];
+    if Ioctl(DRM_IOCTL_ADDFB, @Fb) < 0 then
+    begin
+      WriteLn(StdErr, 'DRM: ADDFB failed errno=', fpgeterrno);
+      Break;
+    end;
+    FFbIds[I] := Fb.FbId;
+  end;
+
+  if I < 2 then
+  begin
+    for I := 0 to 1 do
+    begin
+      if FMaps[I] <> nil then
+      begin
+        DRMMUnmap(FMaps[I], FMapSizes[I]);
+        FMaps[I] := nil;
+      end;
+      if FFbIds[I] <> 0 then
+      begin
+        FbId := FFbIds[I];
+        Ioctl(DRM_IOCTL_RMFB, @FbId);
+        FFbIds[I] := 0;
+      end;
+      if FHandles[I] <> 0 then
+      begin
+        FillChar(DD, SizeOf(DD), 0);
+        DD.Handle := FHandles[I];
+        Ioctl(DRM_IOCTL_DESTROY_DUMB, @DD);
+        FHandles[I] := 0;
+      end;
+    end;
+    Exit;
+  end;
+  Result := True;
+end;
+
+procedure TDRMDevice.DestroyBuffers;
+var
+  I: Integer;
+  FbId: cuint32;
+  DD: TDRMDestroyDumb;
+begin
+  for I := 0 to 1 do
+  begin
+    if FMaps[I] <> nil then
+    begin
+      DRMMUnmap(FMaps[I], FMapSizes[I]);
+      FMaps[I] := nil;
+    end;
+    if FFbIds[I] <> 0 then
+    begin
+      FbId := FFbIds[I];
+      Ioctl(DRM_IOCTL_RMFB, @FbId);
+      FFbIds[I] := 0;
+    end;
+    if FHandles[I] <> 0 then
+    begin
+      FillChar(DD, SizeOf(DD), 0);
+      DD.Handle := FHandles[I];
+      Ioctl(DRM_IOCTL_DESTROY_DUMB, @DD);
+      FHandles[I] := 0;
+    end;
+  end;
+end;
+
+function TDRMDevice.Initialise: Boolean;
+var
+  Crtc: TDRMCrtc;
+begin
+  Result := False;
+  if not OpenCard then
+  begin
+    WriteLn(StdErr, 'DRM: no /dev/dri/cardN could be opened');
+    Exit;
+  end;
+  { Already-master is not an error when the process owns the VT,
+    but EBUSY means a display server still holds DRM master. }
+  if DRMIoctlCall(Fd, DRM_IOCTL_SETMASTER, nil) < 0 then
+    WriteLn(StdErr, 'DRM: SET_MASTER failed errno=', fpgeterrno,
+      ' - stop gdm/lightdm or run on a VT, and use sudo');
+  if not FindMode then Exit;
+  if not CreateBuffers then
+  begin
+    WriteLn(StdErr, 'DRM: dumb buffer creation failed');
+    Exit;
+  end;
+
+  FillChar(Crtc, SizeOf(Crtc), 0);
+  Crtc.CrtcId := FCrtcId;
+  Crtc.FbId := FFbIds[0];
+  Crtc.SetConnectorsPtr := PtrUInt(@FConnectorId);
+  Crtc.CountConnectors := 1;
+  Crtc.Mode := FMode;
+  Crtc.ModeValid := 1;
+  Result := Ioctl(DRM_IOCTL_SETCRTC, @Crtc) >= 0;
+  if not Result then
+    WriteLn(StdErr, 'DRM: initial SETCRTC failed errno=', fpgeterrno,
+      ' (a display server may still own DRM master)');
+end;
+
+procedure TDRMDevice.Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
+var
+  Dest, Source: PByte;
+  CopyBytes, Y: LongInt;
+begin
+  { Write straight into the framebuffer that SETCRTC is scanning out.
+    Some drivers (vmwgfx included) reject a ModeValid=0 SETCRTC used as a
+    page flip with EINVAL, so double buffering via SETCRTC is not portable.
+    Direct front-buffer writes are slower but work everywhere. }
+  if (Src = nil) or (FFbIds[0] = 0) then Exit;
+  if FMaps[0] = nil then Exit;
+  if FPitch <= 0 then Exit;
+  CopyBytes := AWidth * 4;
+  if CopyBytes > FPitch then CopyBytes := FPitch;
+  if CopyBytes > SrcPitch then CopyBytes := SrcPitch;
+  if AHeight > FHeight then AHeight := FHeight;
+  for Y := 0 to AHeight - 1 do
+  begin
+    Dest := FMaps[0] + PtrUInt(Y) * PtrUInt(FPitch);
+    Source := Src + PtrUInt(Y) * PtrUInt(SrcPitch);
+    Move(Source^, Dest^, CopyBytes);
+  end;
+end;
+
+function DRMActive: Boolean;
+begin
+  Result := (DRM <> nil) and (DRM.Fd >= 0) and (DRM.Width > 0);
+end;
+
+end.
