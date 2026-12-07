@@ -1,10 +1,10 @@
-## 开发环境
+### 开发环境
 - fpc trunk(3.3.1)
 - lazarus 4.8
 
-## 自带拼音和五笔(含混拼)输入法
+### 自带拼音和五笔(含混拼)输入法
 
-## 将lcl拷贝到lazarus目录就可以
+### 将lcl拷贝到lazarus目录就可以
 
 ### DRMKMS Widgetset 最适合：
 
