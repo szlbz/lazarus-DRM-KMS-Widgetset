@@ -39,7 +39,7 @@
 | 需要与 Wayland/X11 应用共存 | DRM master 独占特性导致不能简单共存 |
 
 
-下面的截图是在树莓派4 Raspberry Pi OS Lite无桌面的环境运行的效果：
+下面的截图是在树莓派4 Raspberry Pi OS Lite无桌面环境运行的效果：
 <img width="2059" height="1556" alt="ED478A97E4A461BA9F696DB60995BCB2" src="https://github.com/user-attachments/assets/b4be8649-edb4-446c-993d-e33aa5fe4683" />
 <img width="1080" height="810" alt="ED478A97E4A461BA9F696DB60995BCB1" src="https://github.com/user-attachments/assets/c8f6d509-8155-4210-92fc-f02c00d83269" />
 <img width="1080" height="810" alt="290CCAB4FE381545F052894794CD38ED" src="https://github.com/user-attachments/assets/a96c5bcb-c2d8-401f-a036-ceec4283924e" />
