@@ -47,6 +47,50 @@
 | 需要与 Wayland/X11 应用共存 | DRM master 独占特性导致不能简单共存 |
 
 
+### 必需（不满足则无法运行）
+
+| 项 | 实测证据 |
+|---|---|
+| glibc ≥ 2.17 | ELF 版本段只要求 `GLIBC_2.17`；`ldd` 与 strace 均只有 `libc.so.6` / `libdl.so.2` / `libpthread.so.0` / `ld-linux-aarch64.so.1` |
+| 内核 KMS 驱动 + `/dev/dri/cardN` 可读写 | strace 实际 `openat("/dev/dri/card0", O_RDWR)`；权限需 root 或 `video` 组（当前 `lbz` 已在 video 组） |
+| `/dev/input/event*` 可读 | 输入后端直读 evdev；权限需 root 或 `input` 组（当前 `lbz` **不在** input 组，需用 sudo 或 `usermod -aG input lbz`） |
+| 至少一个 `.ttf` 字体文件（中文需含 CJK 字形的 `.ttf`） | 此前 Pi OS Lite 无字体时的 AV 已实测；FPC 的纯 Pascal TTF 读取器不支持 `.otf` / `.ttc` |
+
+### 可选（缺失不阻止运行，只影响功能）
+
+- **`fontconfig`**（`fc-match` / `fc-list`）：实测 `PATH=/nonexistent` 时 `fc-match` 返回 127，代码捕获异常后回退目录扫描。本机的 `fc-match` 对 `charset=4e00` 返回的是 `uming.ttc`，代码因非 `.ttf` 直接丢弃——**实际生效的仍是目录扫描**。它的价值只在按字体名选字体和字体下拉框。
+- **`libsqlite3.so.0`**：真机 `dlopen` 测试确认可加载；只有演示程序「数据库」页用，缺失时该页报错，主程序不崩。
+- **`locales` / `LANG`**：`env -i` 空环境下程序仍能启动到 DRM 阶段；`LANG` 只影响 `fc-match` 的 CJK 匹配优先级，不影响目录扫描。
+
+### 不需要（实测零引用）
+
+- `libdrm`、`libinput`、`cairo`、`EGL`、`libGL`：strace 中匹配数 0；`ldd` 中不存在。已安装也只是占位。
+
+---
+
+## 三、目标系统最小安装命令
+
+```bash
+sudo apt install libc6 libsqlite3-0 fonts-droid-fallback fontconfig locales
+sudo usermod -aG video,input "$USER"   # 若不用 sudo 运行
+```
+
+其中真正不可省的是 `libc6` + **一个含中文的 `.ttf`** + **内核 KMS 驱动与设备权限**；其余三项是增强。
+
+---
+
+## 四、当前设备要跑起来还差什么
+
+不是软件，是显示输出：给 HDMI 接上显示器（让 `status=connected` 且 `modes` 非空），或换用有已连接输出的机器。接好后可直接跑：
+
+```bash
+echo liaobo | sudo -S systemctl stop gdm3
+echo liaobo | sudo -S ./drmkms_gui_demo
+echo liaobo | sudo -S systemctl start gdm3
+```
+
+
+
 下面的截图是在树莓派4 Raspberry Pi OS Lite无桌面环境运行的效果：
 <img width="2059" height="1556" alt="ED478A97E4A461BA9F696DB60995BCB2" src="https://github.com/user-attachments/assets/b4be8649-edb4-446c-993d-e33aa5fe4683" />
 <img width="1080" height="810" alt="ED478A97E4A461BA9F696DB60995BCB1" src="https://github.com/user-attachments/assets/c8f6d509-8155-4210-92fc-f02c00d83269" />
