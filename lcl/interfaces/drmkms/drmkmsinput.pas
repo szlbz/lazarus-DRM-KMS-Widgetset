@@ -15,7 +15,7 @@ unit drmkmsinput;
 interface
 
 uses
-  SysUtils, Classes, ctypes, BaseUnix, Unix, Linux;
+  SysUtils, Classes, ctypes, BaseUnix, Unix, Linux, Syscall;
 
 const
   EV_SYN = $00;
@@ -37,6 +37,10 @@ const
 
   SYN_REPORT = $00;
 
+  { _IOR('E', 0x40 + axis, struct input_absinfo) }
+  EVIOCGABS_BASE = cuint32($80000000) or cuint32(24 shl 16) or
+                   (cuint32(Ord('E')) shl 8) or cuint32($40);
+
 type
   TDRMTimeVal = record
     Sec, USec: clong;
@@ -56,12 +60,19 @@ type
     Value: LongInt;
   end;
 
+  TDRMAbsInfo = record
+    Value, Minimum, Maximum, Fuzz, Flat, Resolution: cint32;
+  end;
+
   TDRMInputDevice = class
   public
     Fd: cint;
     Path: string;
+    HasAbsX, HasAbsY: Boolean;
+    AbsMinX, AbsMaxX, AbsMinY, AbsMaxY: LongInt;
     constructor Create(const APath: string; AFd: cint);
     destructor Destroy; override;
+    procedure ReadAbsInfo;
   end;
 
   TDRMInputQueue = class
@@ -103,11 +114,65 @@ procedure DRMInputGetFds(var Fds: array of cint; var Count: Integer);
 
 implementation
 
+var
+  DRMScreenWidth: LongInt = 1280;
+  DRMScreenHeight: LongInt = 800;
+
+function DRMInputIoctl(Fd: cint; Request: cuint32; Data: Pointer): cint; inline;
+begin
+  Result := cint(do_syscall(syscall_nr_ioctl, TSysParam(Fd),
+    TSysParam(Request), TSysParam(Data)));
+end;
+
+function DRMScaleAbs(AValue, AMin, AMax, AScreenSize: LongInt): LongInt;
+var
+  Range, Span: Int64;
+begin
+  if (AMax <= AMin) or (AScreenSize <= 0) then
+  begin
+    Result := AValue;
+    Exit;
+  end;
+  Span := Int64(AMax) - Int64(AMin);
+  Range := Int64(AValue) - Int64(AMin);
+  Result := LongInt((Range * Int64(AScreenSize - 1)) div Span);
+  if Result < 0 then Result := 0;
+  if Result >= AScreenSize then Result := AScreenSize - 1;
+end;
+
+procedure TDRMInputDevice.ReadAbsInfo;
+var
+  AI: TDRMAbsInfo;
+begin
+  HasAbsX := False;
+  HasAbsY := False;
+  AbsMinX := 0;
+  AbsMaxX := 0;
+  AbsMinY := 0;
+  AbsMaxY := 0;
+  if Fd < 0 then Exit;
+  FillChar(AI, SizeOf(AI), 0);
+  if DRMInputIoctl(Fd, EVIOCGABS_BASE + ABS_X, @AI) >= 0 then
+  begin
+    HasAbsX := AI.Maximum > AI.Minimum;
+    AbsMinX := AI.Minimum;
+    AbsMaxX := AI.Maximum;
+  end;
+  FillChar(AI, SizeOf(AI), 0);
+  if DRMInputIoctl(Fd, EVIOCGABS_BASE + ABS_Y, @AI) >= 0 then
+  begin
+    HasAbsY := AI.Maximum > AI.Minimum;
+    AbsMinY := AI.Minimum;
+    AbsMaxY := AI.Maximum;
+  end;
+end;
+
 constructor TDRMInputDevice.Create(const APath: string; AFd: cint);
 begin
   inherited Create;
   Path := APath;
   Fd := AFd;
+  ReadAbsInfo;
 end;
 
 destructor TDRMInputDevice.Destroy;
@@ -157,6 +222,8 @@ begin
   DRMDebugKeys := GetEnvironmentVariable('DRMKMS_INPUT_LOG') <> '';
   DRMInputDevices := TFPList.Create;
   DRMInputQueue := TDRMInputQueue.Create;
+  DRMScreenWidth := AScreenWidth;
+  DRMScreenHeight := AScreenHeight;
   DRMPointerX := AScreenWidth div 2;
   DRMPointerY := AScreenHeight div 2;
 
@@ -266,10 +333,13 @@ var
   N, I: ssize_t;
   J: Integer;
   E: TInputEventRaw;
+  Dev: TDRMInputDevice;
+  Scaled: LongInt;
 begin
   if (DRMInputDevices = nil) or (DRMInputQueue = nil) then Exit;
   for J := 0 to DRMInputDevices.Count - 1 do
   begin
+    Dev := TDRMInputDevice(DRMInputDevices[J]);
     repeat
       N := FpRead(TDRMInputDevice(DRMInputDevices[J]).Fd, Buf, SizeOf(Buf));
       if N <= 0 then Break;
@@ -308,8 +378,30 @@ begin
             begin
               DRMInputQueue.Add(ikAbs, E.Code, E.Value);
               case E.Code of
-                ABS_X: DRMPointerX := E.Value;
-                ABS_Y: DRMPointerY := E.Value;
+                ABS_X:
+                  begin
+                    Scaled := E.Value;
+                    if Dev.HasAbsX then
+                      Scaled := DRMScaleAbs(E.Value, Dev.AbsMinX, Dev.AbsMaxX,
+                        DRMScreenWidth);
+                    if DRMDebugKeys then
+                      WriteLn(StdErr, 'DRM input: ABS code=', E.Code,
+                        ' raw=', E.Value, ' scaled=', Scaled,
+                        ' device=', Dev.Path);
+                    DRMPointerX := Scaled;
+                  end;
+                ABS_Y:
+                  begin
+                    Scaled := E.Value;
+                    if Dev.HasAbsY then
+                      Scaled := DRMScaleAbs(E.Value, Dev.AbsMinY, Dev.AbsMaxY,
+                        DRMScreenHeight);
+                    if DRMDebugKeys then
+                      WriteLn(StdErr, 'DRM input: ABS code=', E.Code,
+                        ' raw=', E.Value, ' scaled=', Scaled,
+                        ' device=', Dev.Path);
+                    DRMPointerY := Scaled;
+                  end;
               end;
             end;
         end;

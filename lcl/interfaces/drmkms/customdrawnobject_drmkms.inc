@@ -1481,9 +1481,11 @@ end;
 
 procedure TCDWidgetSet.DRComposeAndPresent;
 var
-  I, Y, W, H: LongInt;
+  I, Y, W, H, Asc: LongInt;
   WI, TopMost: TDRMWindowInfo;
   R: TRect;
+  LF: TLOGFONT;
+  FontPath: string;
 begin
   if (DRM = nil) or (ScreenImage = nil) then Exit;
 
@@ -1513,7 +1515,18 @@ begin
     if (TopMost <> nil) and TopMost.Visible then DRDrawWindow(TopMost);
   end;
 
-  { Taskbar: one entry per minimised window, along the bottom edge. }
+  { Taskbar: one entry per minimised window, along the bottom edge.
+    ScreenDC.TextOut raises ENotImplemented on this backend, so the label
+    must go through the same FreeType path as titles and menus. }
+  FillChar(LF, SizeOf(LF), 0);
+  LF.lfHeight := -11;
+  StrPCopy(LF.lfFaceName, 'default');
+  FontPath := BackendGetFontPath(LF, '');
+  if FontPath <> '' then
+  begin
+    Asc := CDWLFontAscentOf(FontPath, 11);
+    if Asc <= 0 then Asc := 9;
+  end;
   SetLength(FTaskRects, 0);
   SetLength(FTaskWIs, 0);
   if FWindowList <> nil then
@@ -1528,12 +1541,9 @@ begin
         240, 240, 240);
       DRImageFrameRect(ScreenImage, R.Left, R.Top, R.Right, R.Bottom,
         1, 24, 24, 24);
-      if ScreenDC <> nil then
-      begin
-        ScreenDC.WindowOrg := Point(0, 0);
-        ScreenDC.BaseWindowOrg := Point(0, 0);
-        ScreenDC.TextOut(R.Left + 6, R.Top + 4, WI.Title);
-      end;
+      if (ScreenDC <> nil) and (FontPath <> '') then
+        WLDualTextOut(ScreenDC, R.Left + 6, R.Top + 4 + Asc, WI.Title,
+          FontPath, 11, colBlack);
       SetLength(FTaskRects, Length(FTaskRects) + 1);
       SetLength(FTaskWIs, Length(FTaskWIs) + 1);
       FTaskRects[High(FTaskRects)] := R;

@@ -103,6 +103,12 @@ type
     FbId, Width, Height, Pitch, Bpp, Depth, Handle: cuint32;
   end;
 
+  { struct drm_mode_fb_dirty_cmd from <drm/drm_mode.h>: 24 bytes. }
+  TDRMDirtyFB = record
+    FbId, Flags, Color, NumClips: cuint32;
+    ClipsPtr: cuint64;
+  end;
+
 const
   { Linux _IOC is not spelled the same way on every architecture: asm-generic
     (x86, arm, arm64, riscv, loongarch, s390) uses 2 direction bits at bit 30
@@ -141,6 +147,11 @@ const
                            (Ord('d') shl 8) or $B3;
   DRM_IOCTL_DESTROY_DUMB = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMDestroyDumb) shl 16) or
                            (Ord('d') shl 8) or $B4;
+  { _IOWR('d', 0xB1, struct drm_mode_fb_dirty_cmd).  vmwgfx and other
+    drivers that track CPU writes need this notification before a
+    front-buffer memcpy becomes visible on the scanout. }
+  DRM_IOCTL_MODE_DIRTYFB = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMDirtyFB) shl 16) or
+                           (Ord('d') shl 8) or $B1;
   { _IOWR('d', 0x00, struct drm_version) }
   DRM_IOCTL_VERSION      = (DRM_IOC_READWRITE shl DRM_IOC_DIRSHIFT) or (SizeOf(TDRMVersion) shl 16) or
                            (Ord('d') shl 8) or $00;
@@ -160,6 +171,7 @@ type
     FMaps: array[0..1] of PByte;
     FMapSizes: array[0..1] of PtrUInt;
     FFront: Integer;
+    FDirtyFailed: Boolean;
     function Ioctl(Request: cuint32; Data: Pointer): Integer;
     function OpenCard: Boolean;
     procedure CloseCard;
@@ -242,6 +254,7 @@ begin
   inherited Create;
   Fd := -1;
   FFront := 0;
+  FDirtyFailed := False;
 end;
 
 destructor TDRMDevice.Destroy;
@@ -578,6 +591,7 @@ procedure TDRMDevice.Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
 var
   Dest, Source: PByte;
   CopyBytes, Y: LongInt;
+  Dirty: TDRMDirtyFB;
 begin
   { Write straight into the framebuffer that SETCRTC is scanning out.
     Some drivers (vmwgfx included) reject a ModeValid=0 SETCRTC used as a
@@ -595,6 +609,23 @@ begin
     Dest := FMaps[0] + PtrUInt(Y) * PtrUInt(FPitch);
     Source := Src + PtrUInt(Y) * PtrUInt(SrcPitch);
     Move(Source^, Dest^, CopyBytes);
+  end;
+
+  { A CPU memcpy into a dumb buffer is not enough on drivers that track
+    dirty state (vmwgfx in particular): without DIRTYFB the scanout keeps
+    showing the old/black buffer even though our own copy is correct.
+    num_clips=0 means "whole framebuffer".  Report a failure once only so
+    the log stays usable on drivers that do not implement this ioctl. }
+  if not FDirtyFailed then
+  begin
+    FillChar(Dirty, SizeOf(Dirty), 0);
+    Dirty.FbId := FFbIds[0];
+    if Ioctl(DRM_IOCTL_MODE_DIRTYFB, @Dirty) < 0 then
+    begin
+      FDirtyFailed := True;
+      WriteLn(StdErr, 'DRM: DIRTYFB failed errno=', fpgeterrno,
+        ' - front-buffer updates may not reach the display');
+    end;
   end;
 end;
 
