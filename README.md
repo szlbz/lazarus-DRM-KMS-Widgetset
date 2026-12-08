@@ -47,6 +47,7 @@
 | 需要与 Wayland/X11 应用共存 | DRM master 独占特性导致不能简单共存 |
 
 
+---
 ### 必需（不满足则无法运行）
 
 | 项 | 实测证据 |
@@ -78,10 +79,6 @@ sudo usermod -aG video,input "$USER"   # 若不用 sudo 运行
 其中真正不可省的是 `libc6` + **一个含中文的 `.ttf`** + **内核 KMS 驱动与设备权限**；其余三项是增强。
 
 ---
-
-## 四、当前设备要跑起来还差什么
-
-不是软件，是显示输出：给 HDMI 接上显示器（让 `status=connected` 且 `modes` 非空），或换用有已连接输出的机器。接好后可直接跑：
 
 ```bash
 echo liaobo | sudo -S systemctl stop gdm3
