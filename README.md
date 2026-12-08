@@ -5,11 +5,11 @@
 ### 自带拼音和五笔(含混拼)输入法
 
 ### 将lcl拷贝到lazarus目录就可以，重新编译lazarus
-<img width="1200" height="752" alt="image" src="https://github.com/user-attachments/assets/1103f946-0f6b-48b3-a74e-c89e1b9d0ca3" />
+<img width="1200" height="752" alt="image" src="https://github.com/user-attachments/assets/1103f946-0f6b-48b3-a74e-c89e1b9d0ca3" />  
 ### 目标系统需要的字体
-- 英文字体：DejaVuSans.ttf
-- 中文字体：simhei.ttf
-将字体拷贝到
+- 英文字体：DejaVuSans.ttf  
+- 中文字体：simhei.ttf  
+将字体拷贝到  
 ```/usr/share/fonts/truetype/manual/```
 
 
