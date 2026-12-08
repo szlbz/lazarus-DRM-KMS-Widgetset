@@ -49,8 +49,8 @@
 
 
 ## DRM/KMS运行条件
----
-### 必需（不满足则无法运行）
+
+### 1、必需（不满足则无法运行）
 
 | 项 | 实测证据 |
 |---|---|
@@ -59,19 +59,19 @@
 | `/dev/input/event*` 可读 | 输入后端直读 evdev；权限需 root 或 `input` 组（当前 `lbz` **不在** input 组，需用 sudo 或 `usermod -aG input lbz`） |
 | 至少一个 `.ttf` 字体文件（中文需含 CJK 字形的 `.ttf`） | 此前 Pi OS Lite 无字体时的 AV 已实测；FPC 的纯 Pascal TTF 读取器不支持 `.otf` / `.ttc` |
 
-### 可选（缺失不阻止运行，只影响功能）
+### 2、可选（缺失不阻止运行，只影响功能）
 
 - **`fontconfig`**（`fc-match` / `fc-list`）：实测 `PATH=/nonexistent` 时 `fc-match` 返回 127，代码捕获异常后回退目录扫描。本机的 `fc-match` 对 `charset=4e00` 返回的是 `uming.ttc`，代码因非 `.ttf` 直接丢弃——**实际生效的仍是目录扫描**。它的价值只在按字体名选字体和字体下拉框。
 - **`libsqlite3.so.0`**：真机 `dlopen` 测试确认可加载；只有演示程序「数据库」页用，缺失时该页报错，主程序不崩。
 - **`locales` / `LANG`**：`env -i` 空环境下程序仍能启动到 DRM 阶段；`LANG` 只影响 `fc-match` 的 CJK 匹配优先级，不影响目录扫描。
 
-### 不需要（实测零引用）
+### 3、不需要（实测零引用）
 
 - `libdrm`、`libinput`、`cairo`、`EGL`、`libGL`：strace 中匹配数 0；`ldd` 中不存在。已安装也只是占位。
 
 ---
 
-## 三、目标系统最小安装命令
+## 目标系统最小安装命令
 
 ```bash
 sudo apt install libc6 libsqlite3-0 fonts-droid-fallback fontconfig locales
