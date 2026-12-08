@@ -101,6 +101,15 @@ type
     FSoftPressed:     Integer;
     FSoftKeys:        array of TDRMSoftKey;
     FSoftToggleRect:  TRect;
+    { The "键盘" toggle docks at the bottom right by default and can be
+      dragged anywhere.  Pressed/Down track a click so releasing without
+      movement still switches the keyboard on. }
+    FSoftToggleX, FSoftToggleY: LongInt;
+    FSoftToggleDownX, FSoftToggleDownY: LongInt;
+    FSoftToggleMoved:  Boolean;
+    FSoftTogglePressed: Boolean;
+    FSoftToggleDragActive: Boolean;
+    FSoftToggleDragOffsetX, FSoftToggleDragOffsetY: LongInt;
     { The panel is docked at the bottom by default; dragging its top handle
       stores a user position for this session. }
     FSoftPanelRect:   TRect;

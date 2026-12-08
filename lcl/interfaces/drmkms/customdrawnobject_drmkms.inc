@@ -300,6 +300,19 @@ begin
             FNeedRepaint := True;
             Continue;
           end;
+          if FSoftTogglePressed and (not FSoftToggleDragActive) then
+            if (Abs(FPointerX - FSoftToggleDownX) > 4) or
+               (Abs(FPointerY - FSoftToggleDownY) > 4) then
+              FSoftToggleDragActive := True;
+          if FSoftToggleDragActive then
+          begin
+            FSoftToggleX := FPointerX - FSoftToggleDragOffsetX;
+            FSoftToggleY := FPointerY - FSoftToggleDragOffsetY;
+            FSoftToggleMoved := True;
+            DRUpdateSoftKeyboardGeometry;
+            FNeedRepaint := True;
+            Continue;
+          end;
           Hit := DRWindowAt(FPointerX, FPointerY);
           FPointerFocus := Hit;
           { The software cursor is part of the framebuffer, so every
@@ -341,6 +354,19 @@ begin
             FSoftPanelX := FPointerX - FSoftDragOffsetX;
             FSoftPanelY := FPointerY - FSoftDragOffsetY;
             FSoftPanelMoved := True;
+            DRUpdateSoftKeyboardGeometry;
+            FNeedRepaint := True;
+            Continue;
+          end;
+          if FSoftTogglePressed and (not FSoftToggleDragActive) then
+            if (Abs(FPointerX - FSoftToggleDownX) > 4) or
+               (Abs(FPointerY - FSoftToggleDownY) > 4) then
+              FSoftToggleDragActive := True;
+          if FSoftToggleDragActive then
+          begin
+            FSoftToggleX := FPointerX - FSoftToggleDragOffsetX;
+            FSoftToggleY := FPointerY - FSoftToggleDragOffsetY;
+            FSoftToggleMoved := True;
             DRUpdateSoftKeyboardGeometry;
             FNeedRepaint := True;
             Continue;
@@ -469,6 +495,24 @@ begin
   X := FPointerX;
   Y := FPointerY;
 
+  { A press on the "键盘" toggle can end anywhere on screen when dragged.
+    Finish it here, before the soft-keyboard branch, so a click (no real
+    movement) still opens the panel while a drag only relocates the toggle. }
+  if FSoftTogglePressed or FSoftToggleDragActive then
+  begin
+    if (Code = BTN_LEFT) and (Value = 0) then
+    begin
+      if (not FSoftToggleDragActive) and
+         (Abs(X - FSoftToggleDownX) < 5) and
+         (Abs(Y - FSoftToggleDownY) < 5) then
+        DRSetSoftKeyboard(True);
+      FSoftTogglePressed := False;
+      FSoftToggleDragActive := False;
+      FNeedRepaint := True;
+      Exit;
+    end;
+  end;
+
   { Soft keyboard owns all clicks while it is active.  It is drawn above
     the windows, so letting a click fall through would type into whatever
     happens to sit behind the panel. }
@@ -520,8 +564,17 @@ begin
   end
   else if DRSoftToggleAt(X, Y) then
   begin
+    { Do not open the panel on press: the same gesture may turn into a
+      drag.  Record the grab and let the release handler decide. }
     if (Code = BTN_LEFT) and (Value <> 0) then
-      DRSetSoftKeyboard(True);
+    begin
+      FSoftTogglePressed := True;
+      FSoftToggleDragActive := False;
+      FSoftToggleDownX := X;
+      FSoftToggleDownY := Y;
+      FSoftToggleDragOffsetX := X - FSoftToggleRect.Left;
+      FSoftToggleDragOffsetY := Y - FSoftToggleRect.Top;
+    end;
     Exit;
   end;
 
@@ -855,8 +908,25 @@ begin
   if not FSoftKeyboardActive then
   begin
     if DRM.Width > 150 then
-      FSoftToggleRect := Rect(DRM.Width - 150, DRM.Height - 30,
-        DRM.Width - 38, DRM.Height - 4);
+    begin
+      if FSoftToggleMoved then
+      begin
+        X := FSoftToggleX;
+        Y := FSoftToggleY;
+        if X < 4 then X := 4;
+        if Y < 4 then Y := 4;
+        if X + 112 > DRM.Width - 4 then X := DRM.Width - 116;
+        if Y + 26 > DRM.Height - 4 then Y := DRM.Height - 30;
+      end
+      else
+      begin
+        X := DRM.Width - 150;
+        Y := DRM.Height - 30;
+        FSoftToggleX := X;
+        FSoftToggleY := Y;
+      end;
+      FSoftToggleRect := Rect(X, Y, X + 112, Y + 26);
+    end;
     Exit;
   end;
 
