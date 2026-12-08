@@ -61,6 +61,18 @@ type
     destructor Destroy; override;
   end;
 
+  { On-screen keyboard.  Soft keys are injected into the ordinary key
+    dispatch path, so the IME still sees them exactly like evdev keys. }
+  TDRMSoftKeyKind = (skChar, skShift, skIME, skScheme, skClose);
+
+  TDRMSoftKey = record
+    R: TRect;
+    VK: Word;
+    Ch: Char;
+    Kind: TDRMSoftKeyKind;
+    Caption: string;
+  end;
+
   { TCDWidgetSet }
 
   TCDWidgetSet = class(TWidgetSet)
@@ -81,6 +93,23 @@ type
       falls back to the pointer and follows the mouse around the screen. }
     FLastIMEAnchor:   TPoint;
     FLastIMEAnchorValid: Boolean;
+    { Screen keyboard.  FSoftKeyboardActive means the real keyboard is
+      switched off (except the Ctrl+Alt+K hotkey); FSoftShift is a sticky
+      shift owned by the on-screen keys. }
+    FSoftKeyboardActive: Boolean;
+    FSoftShift:       Boolean;
+    FSoftPressed:     Integer;
+    FSoftKeys:        array of TDRMSoftKey;
+    FSoftToggleRect:  TRect;
+    { The panel is docked at the bottom by default; dragging its top handle
+      stores a user position for this session. }
+    FSoftPanelRect:   TRect;
+    FSoftDragHandleRect: TRect;
+    FSoftPanelX, FSoftPanelY: LongInt;
+    FSoftPanelTop:    LongInt;
+    FSoftPanelMoved:  Boolean;
+    FSoftDragActive:  Boolean;
+    FSoftDragOffsetX, FSoftDragOffsetY: LongInt;
     FShiftHeld:       Boolean;
     FCtrlHeld:        Boolean;
     FAltHeld:         Boolean;
@@ -135,6 +164,13 @@ type
     function  DRCurrentShiftState: TShiftState;
     procedure DRHandleInput;
     procedure DRHandleMouseButton(Code: LongWord; Value: LongInt);
+    procedure DRUpdateSoftKeyboardGeometry;
+    procedure DRDrawSoftKeyboard;
+    function  DRSoftKeyAt(X, Y: LongInt): Integer;
+    function  DRSoftToggleAt(X, Y: LongInt): Boolean;
+    procedure DRSoftKeyClick(AIndex: Integer);
+    procedure DRSoftInjectKey(AKey: Word; ACh: Char);
+    procedure DRSetSoftKeyboard(AActive: Boolean);
     procedure DRRaiseWindow(WI: TDRMWindowInfo);
     { The window that must stay above every other one: a menu / combobox
       pop-up (bsNone) or the modal form.  Both own the input while they are
@@ -277,6 +313,7 @@ function CDWLTextWidth(AFont: TFreeTypeFont; const S: string): Single;
 function CDWLTextWidthOf(const AFontPath: string; APointSize: Integer;
   const S: string): LongInt;
 function CDWLFontAscentOf(const AFontPath: string; APointSize: Integer): Integer;
+function CDWLFontLineHeightOf(const AFontPath: string; APointSize: Integer): Integer;
 procedure WLDualTextOut(ACanvas: TLazCanvas; X, Y: Integer;
   const S: string; const AMainFontPath: string; APointSize: Integer;
   AColor: TFPColor);

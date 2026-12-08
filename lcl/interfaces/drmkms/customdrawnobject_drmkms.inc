@@ -291,6 +291,15 @@ begin
           DRUpdatePointer;
           FPointerX := DRMPointerX;
           FPointerY := DRMPointerY;
+          if FSoftDragActive then
+          begin
+            FSoftPanelX := FPointerX - FSoftDragOffsetX;
+            FSoftPanelY := FPointerY - FSoftDragOffsetY;
+            FSoftPanelMoved := True;
+            DRUpdateSoftKeyboardGeometry;
+            FNeedRepaint := True;
+            Continue;
+          end;
           Hit := DRWindowAt(FPointerX, FPointerY);
           FPointerFocus := Hit;
           { The software cursor is part of the framebuffer, so every
@@ -327,6 +336,26 @@ begin
           DRUpdatePointer;
           FPointerX := DRMPointerX;
           FPointerY := DRMPointerY;
+          if FSoftDragActive then
+          begin
+            FSoftPanelX := FPointerX - FSoftDragOffsetX;
+            FSoftPanelY := FPointerY - FSoftDragOffsetY;
+            FSoftPanelMoved := True;
+            DRUpdateSoftKeyboardGeometry;
+            FNeedRepaint := True;
+            Continue;
+          end;
+          { VMware's VMMouse delivers absolute events.  Without this branch
+            a title-bar press starts the drag but no move event ever moves
+            the window, while a relative mouse does. }
+          if (FDragWI <> nil) and (FDragMode = 1) then
+          begin
+            if DRPopupsOpen then DRClosePopups;
+            FDragWI.Left := FPointerX - FDragOffsetX;
+            FDragWI.Top := FPointerY - FDragOffsetY + FDragWI.DecorHeight;
+            FNeedRepaint := True;
+            Continue;
+          end;
           Hit := DRWindowAt(FPointerX, FPointerY);
           FPointerFocus := Hit;
           FNeedRepaint := True;
@@ -350,6 +379,20 @@ begin
             DRHandleMouseButton(E.Code, E.Value);
             Continue;
           end;
+          { Ctrl+Alt+K switches between the real keyboard and the on-screen
+            keyboard.  It stays available while the soft keyboard is active,
+            otherwise there would be no way back without a mouse. }
+          case E.Code of
+            29, 97: FCtrlHeld := E.Value <> 0;
+            56, 100: FAltHeld := E.Value <> 0;
+          end;
+          if FCtrlHeld and FAltHeld and (E.Code = 37) then
+          begin
+            if E.Value <> 0 then
+              DRSetSoftKeyboard(not FSoftKeyboardActive);
+            Continue;
+          end;
+          if FSoftKeyboardActive then Continue;
           VK := DREvdevToVK(E.Code);
           case E.Code of
             42, 54: FShiftHeld := E.Value <> 0;
@@ -425,6 +468,62 @@ begin
   FPointerY := DRMPointerY;
   X := FPointerX;
   Y := FPointerY;
+
+  { Soft keyboard owns all clicks while it is active.  It is drawn above
+    the windows, so letting a click fall through would type into whatever
+    happens to sit behind the panel. }
+  if FSoftKeyboardActive then
+  begin
+    if Length(FSoftKeys) = 0 then DRUpdateSoftKeyboardGeometry;
+    { Top strip is a grab handle, not a key.  Releasing the button anywhere
+      ends the drag without activating the key under the pointer. }
+    if Code = BTN_LEFT then
+    begin
+      if Value <> 0 then
+      begin
+        if PtInRect(FSoftDragHandleRect, Point(X, Y)) then
+        begin
+          FSoftDragActive := True;
+          FSoftDragOffsetX := X - FSoftPanelX;
+          FSoftDragOffsetY := Y - FSoftPanelY;
+          Exit;
+        end;
+      end
+      else if FSoftDragActive then
+      begin
+        FSoftDragActive := False;
+        Exit;
+      end;
+    end;
+    I := DRSoftKeyAt(X, Y);
+    if I >= 0 then
+    begin
+      if Code = BTN_LEFT then
+      begin
+        if Value <> 0 then
+          FSoftPressed := I
+        else
+        begin
+          if FSoftPressed = I then DRSoftKeyClick(I);
+          FSoftPressed := -1;
+        end;
+        FNeedRepaint := True;
+      end;
+      Exit;
+    end;
+    if FSoftPressed >= 0 then
+    begin
+      FSoftPressed := -1;
+      FNeedRepaint := True;
+    end;
+    Exit;
+  end
+  else if DRSoftToggleAt(X, Y) then
+  begin
+    if (Code = BTN_LEFT) and (Value <> 0) then
+      DRSetSoftKeyboard(True);
+    Exit;
+  end;
 
   { Taskbar hit test comes first: entries live over the background. }
   for I := 0 to High(FTaskRects) do
@@ -636,6 +735,370 @@ begin
   DRImageFillRect(AImg, X1, Y2 - AThick, X2, Y2, R, G, B);
   DRImageFillRect(AImg, X1, Y1, X1 + AThick, Y2, R, G, B);
   DRImageFillRect(AImg, X2 - AThick, Y1, X2, Y2, R, G, B);
+end;
+
+{ ------------------------------------------------------------------
+  On-screen keyboard.  The panel is a compositor overlay, not an LCL form:
+  it must work before a desktop, window manager or focus manager exists.
+  Soft keys are delivered through the same IME/key callback path as real
+  evdev keys, so pinyin/wubi composition and UTF-8 commit stay identical. }
+procedure TCDWidgetSet.DRSetSoftKeyboard(AActive: Boolean);
+begin
+  if FSoftKeyboardActive = AActive then Exit;
+  FSoftKeyboardActive := AActive;
+  { A composition started on the physical keyboard must not survive the
+    switch: the candidate strip would otherwise keep showing stale letters
+    (e.g. "sd" with no match) at the new input device. }
+  DRIMECancel;
+  FSoftPressed := -1;
+  FSoftShift := False;
+  FSoftDragActive := False;
+  if not AActive then
+  begin
+    FSoftPanelMoved := False;
+    FSoftPanelTop := 0;
+  end;
+  DRUpdateSoftKeyboardGeometry;
+  FNeedRepaint := True;
+end;
+
+procedure TCDWidgetSet.DRUpdateSoftKeyboardGeometry;
+type
+  TSoftKeyDef = record
+    Row, Col, Cols: Integer;
+    Caption: string;
+    VK: Word;
+    Ch: Char;
+    Kind: TDRMSoftKeyKind;
+  end;
+const
+  GridCols = 16;
+  GridRows = 5;
+  Margin = 8;
+  Gap = 4;
+  HandleH = 24;
+  Keys: array[0..60] of TSoftKeyDef = (
+    (Row:0; Col:0;  Cols:1; Caption:'1'; VK:VK_1; Ch:'1'; Kind:skChar),
+    (Row:0; Col:1;  Cols:1; Caption:'2'; VK:VK_2; Ch:'2'; Kind:skChar),
+    (Row:0; Col:2;  Cols:1; Caption:'3'; VK:VK_3; Ch:'3'; Kind:skChar),
+    (Row:0; Col:3;  Cols:1; Caption:'4'; VK:VK_4; Ch:'4'; Kind:skChar),
+    (Row:0; Col:4;  Cols:1; Caption:'5'; VK:VK_5; Ch:'5'; Kind:skChar),
+    (Row:0; Col:5;  Cols:1; Caption:'6'; VK:VK_6; Ch:'6'; Kind:skChar),
+    (Row:0; Col:6;  Cols:1; Caption:'7'; VK:VK_7; Ch:'7'; Kind:skChar),
+    (Row:0; Col:7;  Cols:1; Caption:'8'; VK:VK_8; Ch:'8'; Kind:skChar),
+    (Row:0; Col:8;  Cols:1; Caption:'9'; VK:VK_9; Ch:'9'; Kind:skChar),
+    (Row:0; Col:9;  Cols:1; Caption:'0'; VK:VK_0; Ch:'0'; Kind:skChar),
+    (Row:0; Col:10; Cols:1; Caption:'-'; VK:VK_OEM_MINUS; Ch:'-'; Kind:skChar),
+    (Row:0; Col:11; Cols:1; Caption:'='; VK:VK_OEM_PLUS; Ch:'='; Kind:skChar),
+    (Row:0; Col:12; Cols:2; Caption:'Backspace'; VK:VK_BACK; Ch:#8; Kind:skChar),
+    (Row:0; Col:14; Cols:1; Caption:'Esc'; VK:VK_ESCAPE; Ch:#27; Kind:skChar),
+    (Row:0; Col:15; Cols:1; Caption:'关'; VK:0; Ch:#0; Kind:skClose),
+
+    (Row:1; Col:0;  Cols:1; Caption:'Tab'; VK:VK_TAB; Ch:#9; Kind:skChar),
+    (Row:1; Col:1;  Cols:1; Caption:'q'; VK:VK_Q; Ch:'q'; Kind:skChar),
+    (Row:1; Col:2;  Cols:1; Caption:'w'; VK:VK_W; Ch:'w'; Kind:skChar),
+    (Row:1; Col:3;  Cols:1; Caption:'e'; VK:VK_E; Ch:'e'; Kind:skChar),
+    (Row:1; Col:4;  Cols:1; Caption:'r'; VK:VK_R; Ch:'r'; Kind:skChar),
+    (Row:1; Col:5;  Cols:1; Caption:'t'; VK:VK_T; Ch:'t'; Kind:skChar),
+    (Row:1; Col:6;  Cols:1; Caption:'y'; VK:VK_Y; Ch:'y'; Kind:skChar),
+    (Row:1; Col:7;  Cols:1; Caption:'u'; VK:VK_U; Ch:'u'; Kind:skChar),
+    (Row:1; Col:8;  Cols:1; Caption:'i'; VK:VK_I; Ch:'i'; Kind:skChar),
+    (Row:1; Col:9;  Cols:1; Caption:'o'; VK:VK_O; Ch:'o'; Kind:skChar),
+    (Row:1; Col:10; Cols:1; Caption:'p'; VK:VK_P; Ch:'p'; Kind:skChar),
+    (Row:1; Col:11; Cols:1; Caption:'['; VK:VK_OEM_4; Ch:'['; Kind:skChar),
+    (Row:1; Col:12; Cols:1; Caption:']'; VK:VK_OEM_6; Ch:']'; Kind:skChar),
+    (Row:1; Col:13; Cols:3; Caption:'Enter'; VK:VK_RETURN; Ch:#13; Kind:skChar),
+
+    (Row:2; Col:1;  Cols:1; Caption:'a'; VK:VK_A; Ch:'a'; Kind:skChar),
+    (Row:2; Col:2;  Cols:1; Caption:'s'; VK:VK_S; Ch:'s'; Kind:skChar),
+    (Row:2; Col:3;  Cols:1; Caption:'d'; VK:VK_D; Ch:'d'; Kind:skChar),
+    (Row:2; Col:4;  Cols:1; Caption:'f'; VK:VK_F; Ch:'f'; Kind:skChar),
+    (Row:2; Col:5;  Cols:1; Caption:'g'; VK:VK_G; Ch:'g'; Kind:skChar),
+    (Row:2; Col:6;  Cols:1; Caption:'h'; VK:VK_H; Ch:'h'; Kind:skChar),
+    (Row:2; Col:7;  Cols:1; Caption:'j'; VK:VK_J; Ch:'j'; Kind:skChar),
+    (Row:2; Col:8;  Cols:1; Caption:'k'; VK:VK_K; Ch:'k'; Kind:skChar),
+    (Row:2; Col:9;  Cols:1; Caption:'l'; VK:VK_L; Ch:'l'; Kind:skChar),
+    (Row:2; Col:10; Cols:1; Caption:';'; VK:VK_OEM_1; Ch:';'; Kind:skChar),
+    (Row:2; Col:11; Cols:1; Caption:''''; VK:VK_OEM_7; Ch:''''; Kind:skChar),
+    (Row:2; Col:12; Cols:2; Caption:'\'; VK:VK_OEM_5; Ch:'\'; Kind:skChar),
+    (Row:2; Col:14; Cols:1; Caption:'PgUp'; VK:VK_PRIOR; Ch:'-'; Kind:skChar),
+    (Row:2; Col:15; Cols:1; Caption:'PgDn'; VK:VK_NEXT; Ch:'='; Kind:skChar),
+
+    (Row:3; Col:0;  Cols:2; Caption:'Shift'; VK:VK_LSHIFT; Ch:#0; Kind:skShift),
+    (Row:3; Col:2;  Cols:1; Caption:'z'; VK:VK_Z; Ch:'z'; Kind:skChar),
+    (Row:3; Col:3;  Cols:1; Caption:'x'; VK:VK_X; Ch:'x'; Kind:skChar),
+    (Row:3; Col:4;  Cols:1; Caption:'c'; VK:VK_C; Ch:'c'; Kind:skChar),
+    (Row:3; Col:5;  Cols:1; Caption:'v'; VK:VK_V; Ch:'v'; Kind:skChar),
+    (Row:3; Col:6;  Cols:1; Caption:'b'; VK:VK_B; Ch:'b'; Kind:skChar),
+    (Row:3; Col:7;  Cols:1; Caption:'n'; VK:VK_N; Ch:'n'; Kind:skChar),
+    (Row:3; Col:8;  Cols:1; Caption:'m'; VK:VK_M; Ch:'m'; Kind:skChar),
+    (Row:3; Col:9;  Cols:1; Caption:','; VK:VK_OEM_COMMA; Ch:','; Kind:skChar),
+    (Row:3; Col:10; Cols:1; Caption:'.'; VK:VK_OEM_PERIOD; Ch:'.'; Kind:skChar),
+    (Row:3; Col:11; Cols:1; Caption:'/'; VK:VK_OEM_2; Ch:'/'; Kind:skChar),
+    (Row:3; Col:12; Cols:4; Caption:'Space'; VK:VK_SPACE; Ch:' '; Kind:skChar),
+
+    (Row:4; Col:0;  Cols:3; Caption:'中/英'; VK:0; Ch:#0; Kind:skIME),
+    (Row:4; Col:3;  Cols:3; Caption:'拼/五'; VK:0; Ch:#0; Kind:skScheme),
+    (Row:4; Col:6;  Cols:2; Caption:'清除'; VK:VK_ESCAPE; Ch:#27; Kind:skChar),
+    (Row:4; Col:8;  Cols:2; Caption:'确认'; VK:VK_RETURN; Ch:#13; Kind:skChar),
+    (Row:4; Col:10; Cols:3; Caption:'上一页'; VK:VK_PRIOR; Ch:'-'; Kind:skChar),
+    (Row:4; Col:13; Cols:3; Caption:'下一页'; VK:VK_NEXT; Ch:'='; Kind:skChar)
+  );
+var
+  PanelW, PanelH, X, Y, KeyW, KeyH: LongInt;
+  I, L, T, R, B: LongInt;
+begin
+  SetLength(FSoftKeys, 0);
+  FSoftToggleRect := Rect(0, 0, 0, 0);
+  if DRM = nil then Exit;
+
+  if not FSoftKeyboardActive then
+  begin
+    if DRM.Width > 150 then
+      FSoftToggleRect := Rect(DRM.Width - 150, DRM.Height - 30,
+        DRM.Width - 38, DRM.Height - 4);
+    Exit;
+  end;
+
+  PanelW := 960;
+  if PanelW > DRM.Width - 16 then PanelW := DRM.Width - 16;
+  PanelH := 240;
+  if PanelH > DRM.Height - 40 then PanelH := DRM.Height - 40;
+  if (PanelW < 320) or (PanelH < 120) then Exit;
+  X := (DRM.Width - PanelW) div 2;
+  { Dock the panel at the bottom edge, just above the taskbar.  A drag of
+    the top handle stores a user position until the keyboard is closed. }
+  Y := DRM.Height - PanelH - 34;
+  if Y < 4 then Y := 4;
+  if FSoftPanelMoved then
+  begin
+    X := FSoftPanelX;
+    Y := FSoftPanelY;
+    if X < 4 then X := 4;
+    if Y < 4 then Y := 4;
+    if X + PanelW > DRM.Width - 4 then X := DRM.Width - PanelW - 4;
+    if Y + PanelH > DRM.Height - 4 then Y := DRM.Height - PanelH - 4;
+  end
+  else
+  begin
+    FSoftPanelX := X;
+    FSoftPanelY := Y;
+  end;
+  FSoftPanelRect := Rect(X, Y, X + PanelW, Y + PanelH);
+  FSoftPanelTop := Y;
+  FSoftDragHandleRect := Rect(X, Y, X + PanelW, Y + HandleH);
+  KeyW := (PanelW - 2 * Margin - (GridCols - 1) * Gap) div GridCols;
+  KeyH := (PanelH - 2 * Margin - HandleH - (GridRows - 1) * Gap) div GridRows;
+  if (KeyW < 8) or (KeyH < 8) then Exit;
+
+  SetLength(FSoftKeys, Length(Keys));
+  for I := 0 to High(Keys) do
+  begin
+    L := X + Margin + Keys[I].Col * (KeyW + Gap);
+    T := Y + Margin + HandleH + Keys[I].Row * (KeyH + Gap);
+    R := L + Keys[I].Cols * KeyW + (Keys[I].Cols - 1) * Gap;
+    B := T + KeyH;
+    FSoftKeys[I].R := Rect(L, T, R, B);
+    FSoftKeys[I].VK := Keys[I].VK;
+    FSoftKeys[I].Ch := Keys[I].Ch;
+    FSoftKeys[I].Kind := Keys[I].Kind;
+    FSoftKeys[I].Caption := Keys[I].Caption;
+  end;
+end;
+
+function TCDWidgetSet.DRSoftKeyAt(X, Y: LongInt): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  if Length(FSoftKeys) = 0 then Exit;
+  for I := 0 to High(FSoftKeys) do
+    if PtInRect(FSoftKeys[I].R, Point(X, Y)) then Exit(I);
+end;
+
+function TCDWidgetSet.DRSoftToggleAt(X, Y: LongInt): Boolean;
+begin
+  Result := PtInRect(FSoftToggleRect, Point(X, Y));
+end;
+
+procedure TCDWidgetSet.DRSoftInjectKey(AKey: Word; ACh: Char);
+var
+  WI: TDRMWindowInfo;
+begin
+  WI := FKeyboardFocus;
+  if (WI = nil) and (FWindowList <> nil) and (FWindowList.Count > 0) then
+    WI := TDRMWindowInfo(FWindowList[FWindowList.Count - 1]);
+  if (WI = nil) or (WI.LCLForm = nil) then Exit;
+  case DRIMEKey(AKey, ACh, False, False) of
+    ikHandled:
+      begin
+        FNeedRepaint := True;
+        Exit;
+      end;
+    ikCommit:
+      begin
+        DRSendUTF8(WI, DRIMEPendingCommit);
+        FNeedRepaint := True;
+        Exit;
+      end;
+    ikCommitPass:
+      begin
+        DRSendUTF8(WI, DRIMEPendingCommit);
+        FNeedRepaint := True;
+      end;
+  end;
+  CallbackKeyDown(WI, AKey);
+  if ACh <> #0 then CallbackKeyChar(WI, 0, ACh);
+  CallbackKeyUp(WI, AKey);
+end;
+
+procedure TCDWidgetSet.DRSoftKeyClick(AIndex: Integer);
+var
+  Ch: Char;
+begin
+  if (AIndex < 0) or (AIndex >= Length(FSoftKeys)) then Exit;
+  case FSoftKeys[AIndex].Kind of
+    skShift: FSoftShift := not FSoftShift;
+    skIME: DRIMEToggle;
+    skScheme:
+      begin
+        if not DRIMEChinese then DRIMEChinese := True;
+        if DRIMEScheme = imsPinyin then DRIMEScheme := imsWubi
+        else DRIMEScheme := imsPinyin;
+        DRIMECancel;
+      end;
+    skClose:
+      begin
+        DRSetSoftKeyboard(False);
+        Exit;
+      end;
+    skChar:
+      begin
+        Ch := FSoftKeys[AIndex].Ch;
+        if FSoftShift and (Ch >= 'a') and (Ch <= 'z') then
+          Ch := Chr(Ord(Ch) - 32);
+        DRSoftInjectKey(FSoftKeys[AIndex].VK, Ch);
+      end;
+  end;
+  FNeedRepaint := True;
+end;
+
+procedure TCDWidgetSet.DRDrawSoftKeyboard;
+var
+  LF: TLogFont;
+  FontPath: string;
+  Asc, I, R, G, B, TX, TY, TW, PanelL, PanelT, PanelR, PanelB,
+  KeyH, TextH: LongInt;
+  Caption: string;
+begin
+  if ScreenImage = nil then Exit;
+  DRUpdateSoftKeyboardGeometry;
+  FillChar(LF, SizeOf(LF), 0);
+  LF.lfHeight := -11;
+  StrPCopy(LF.lfFaceName, 'default');
+  FontPath := BackendGetFontPath(LF, '');
+  if FontPath <> '' then
+  begin
+    Asc := CDWLFontAscentOf(FontPath, 11);
+    if Asc <= 0 then Asc := 9;
+  end
+  else Asc := 9;
+  { WLDualTextOut takes a baseline, not the top of the text box.  Measure
+    the real line height and centre the box in the button; the old fixed
+    top + 3 + ascent parked every caption well above the key centre. }
+  TextH := CDWLFontLineHeightOf(FontPath, 11);
+  if TextH <= 0 then TextH := Asc + 3;
+
+  if not FSoftKeyboardActive then
+  begin
+    if (FSoftToggleRect.Right <= FSoftToggleRect.Left) then Exit;
+    DRImageFillRect(ScreenImage, FSoftToggleRect.Left, FSoftToggleRect.Top,
+      FSoftToggleRect.Right, FSoftToggleRect.Bottom, 58, 92, 140);
+    DRImageFrameRect(ScreenImage, FSoftToggleRect.Left, FSoftToggleRect.Top,
+      FSoftToggleRect.Right, FSoftToggleRect.Bottom, 1, 20, 40, 70);
+    if (ScreenDC <> nil) and (FontPath <> '') then
+    begin
+      TW := DRTextPixels('键盘', 8, 15);
+      TX := FSoftToggleRect.Left +
+        (FSoftToggleRect.Right - FSoftToggleRect.Left - TW) div 2;
+      WLDualTextOut(ScreenDC, TX, FSoftToggleRect.Top +
+        (FSoftToggleRect.Bottom - FSoftToggleRect.Top - TextH) div 2 + Asc,
+        '键盘', FontPath, 11, colWhite);
+    end;
+    Exit;
+  end;
+
+  if Length(FSoftKeys) = 0 then Exit;
+  PanelL := FSoftPanelRect.Left;
+  PanelT := FSoftPanelRect.Top;
+  PanelR := FSoftPanelRect.Right;
+  PanelB := FSoftPanelRect.Bottom;
+  if PanelR <= PanelL then Exit;
+  DRImageFillRect(ScreenImage, PanelL, PanelT, PanelR, PanelB,
+    210, 214, 220);
+  DRImageFrameRect(ScreenImage, PanelL, PanelT, PanelR, PanelB,
+    2, 40, 48, 60);
+
+  { Grab handle: a distinct strip across the top of the panel. }
+  DRImageFillRect(ScreenImage, FSoftDragHandleRect.Left,
+    FSoftDragHandleRect.Top, FSoftDragHandleRect.Right,
+    FSoftDragHandleRect.Bottom, 168, 176, 188);
+  DRImageFrameRect(ScreenImage, FSoftDragHandleRect.Left,
+    FSoftDragHandleRect.Top, FSoftDragHandleRect.Right,
+    FSoftDragHandleRect.Bottom, 1, 40, 48, 60);
+  if (ScreenDC <> nil) and (FontPath <> '') then
+  begin
+    Caption := '拖动软键盘';
+    TW := DRTextPixels(Caption, 8, 15);
+    TX := (FSoftDragHandleRect.Left + FSoftDragHandleRect.Right - TW) div 2;
+    WLDualTextOut(ScreenDC, TX, FSoftDragHandleRect.Top +
+      (FSoftDragHandleRect.Bottom - FSoftDragHandleRect.Top - TextH) div 2 + Asc,
+      Caption, FontPath, 11, colWhite);
+  end;
+
+  for I := 0 to High(FSoftKeys) do
+  begin
+    R := 255; G := 255; B := 252;
+    case FSoftKeys[I].Kind of
+      skShift:
+        if FSoftShift then begin R := 190; G := 218; B := 250; end;
+      skIME:
+        if DRIMEChinese then begin R := 58; G := 92; B := 140; end;
+      skScheme:
+        if DRIMEScheme = imsWubi then begin R := 40; G := 110; B := 62; end;
+      skClose:
+        begin R := 190; G := 80; B := 70; end;
+    end;
+    if I = FSoftPressed then
+    begin
+      R := 170; G := 205; B := 245;
+      if FSoftKeys[I].Kind = skClose then begin R := 220; G := 100; B := 80; end;
+    end;
+    DRImageFillRect(ScreenImage, FSoftKeys[I].R.Left, FSoftKeys[I].R.Top,
+      FSoftKeys[I].R.Right, FSoftKeys[I].R.Bottom, R, G, B);
+    DRImageFrameRect(ScreenImage, FSoftKeys[I].R.Left, FSoftKeys[I].R.Top,
+      FSoftKeys[I].R.Right, FSoftKeys[I].R.Bottom, 1, 80, 84, 92);
+
+    Caption := FSoftKeys[I].Caption;
+    if (ScreenDC <> nil) and (FontPath <> '') then
+    begin
+      TW := DRTextPixels(Caption, 8, 15);
+      TX := FSoftKeys[I].R.Left +
+        (FSoftKeys[I].R.Right - FSoftKeys[I].R.Left - TW) div 2;
+      if TX < FSoftKeys[I].R.Left + 2 then TX := FSoftKeys[I].R.Left + 2;
+      KeyH := FSoftKeys[I].R.Bottom - FSoftKeys[I].R.Top;
+      TY := FSoftKeys[I].R.Top + (KeyH - TextH) div 2 + Asc;
+      if (FSoftKeys[I].Kind = skIME) and DRIMEChinese then
+        WLDualTextOut(ScreenDC, TX, TY, Caption, FontPath, 11, colWhite)
+      else if (FSoftKeys[I].Kind = skScheme) and
+              (DRIMEScheme = imsWubi) then
+        WLDualTextOut(ScreenDC, TX, TY, Caption, FontPath, 11, colWhite)
+      else if FSoftKeys[I].Kind = skClose then
+        WLDualTextOut(ScreenDC, TX, TY, Caption, FontPath, 11, colWhite)
+      else
+        WLDualTextOut(ScreenDC, TX, TY, Caption, FontPath, 11, colBlack);
+    end;
+  end;
 end;
 
 { ------------------------------------------------------------------
@@ -1229,10 +1692,10 @@ end;
   edit control places it - and returned in screen coordinates. }
 function TCDWidgetSet.DRIMEAnchor(out P: TPoint): Boolean;
 var
-  WI: TDRMWindowInfo;
-  C: TWinControl;
+  WI, CandidateWI: TDRMWindowInfo;
+  C, Probe: TWinControl;
   Before: string;
-  Row, X, W, LineH: LongInt;
+  Row, X, W, LineH, I: LongInt;
   CC: TControlCanvas;
   Pt: TPoint;
   Ctrl: TControl;
@@ -1240,7 +1703,28 @@ begin
   Result := False;
   P := Point(0, 0);
   WI := FKeyboardFocus;
-  if WI = nil then WI := DRWindowAt(FPointerX, FPointerY);
+  { Never pick the window under the mouse here: while the soft keyboard is
+    up the pointer is over the overlay, and using its position made the
+    candidate strip jump around with the cursor.  Walk the windows instead
+    and take the topmost one that actually owns a text input. }
+  if WI = nil then
+  begin
+    if FWindowList <> nil then
+      for I := FWindowList.Count - 1 downto 0 do
+      begin
+        CandidateWI := TDRMWindowInfo(FWindowList[I]);
+        if (CandidateWI = nil) or (CandidateWI.LCLForm = nil) or
+           not CandidateWI.LCLForm.Visible then Continue;
+        Probe := CandidateWI.LCLForm.ActiveControl;
+        if not DRIMETextInput(Probe) then
+          Probe := DRFindFocusedTextInput(CandidateWI.LCLForm);
+        if DRIMETextInput(Probe) then
+        begin
+          WI := CandidateWI;
+          Break;
+        end;
+      end;
+  end;
   if (WI = nil) or (WI.LCLForm = nil) then Exit;
 
   C := WI.LCLForm.ActiveControl;
@@ -1321,7 +1805,7 @@ const
 var
   LF: TLogFont;
   FontPath: string;
-  Asc, I, N, Pages, X, Y, W, H, LineW: LongInt;
+  Asc, I, N, Pages, X, Y, W, H, LineW, PanelTop: LongInt;
   Line1, Line2, Num, Glyph: string;
   Anchor: TPoint;
 begin
@@ -1410,10 +1894,11 @@ begin
   W := W + 30;
   H := PAD * 2 + LINEH * 2;
 
-  { Under the caret of the control being edited; falls back to the pointer
-    when no text control has focus.  Flips above when the screen ends.
-    The anchor sits on the edit's bottom edge, so keep a 6 px gap: the
-    strip must never cover the control it belongs to. }
+  { Under the caret of the control being edited; a cached caret is used if
+    the control loses focus, and the strip is hidden (not hung off the
+    pointer) while the soft keyboard is active.  Flips above when the
+    screen ends.  The anchor sits on the edit's bottom edge, so keep a
+    6 px gap: the strip must never cover the control it belongs to. }
   if DRIMEAnchor(Anchor) then
   begin
     X := Anchor.X + 2;
@@ -1427,6 +1912,16 @@ begin
     X := FLastIMEAnchor.X + 2;
     Y := FLastIMEAnchor.Y + 6;
   end
+  else if FSoftKeyboardActive then
+  begin
+    { Clicking a soft key moves LCL focus off the edit, so DRIMEAnchor can
+      fail while the panel is up.  Hiding the strip here made pinyin look
+      dead ("cannot type Chinese").  Pin it to the stretched-out area just
+      above the panel instead: stable, never tied to the mouse pointer, and
+      restored to the caret as soon as a text control regains focus. }
+    X := FSoftPanelRect.Left + (FSoftPanelRect.Right - FSoftPanelRect.Left - W) div 2;
+    Y := FSoftPanelRect.Top - H - 6;
+  end
   else
   begin
     X := FPointerX + 18;
@@ -1436,6 +1931,18 @@ begin
   if Y + H > DRM.Height - 4 then Y := Y - H - 30;
   if X < 4 then X := 4;
   if Y < 4 then Y := 4;
+
+  { While the on-screen keyboard is up, keep the candidates above its panel
+    wherever the user has dragged it. }
+  if FSoftKeyboardActive and (FSoftPanelRect.Top > 0) then
+  begin
+    PanelTop := FSoftPanelRect.Top;
+    if Y + H > PanelTop - 6 then
+    begin
+      Y := PanelTop - H - 6;
+      if Y < 4 then Y := 4;
+    end;
+  end;
 
   DRImageFillRect(ScreenImage, X, Y, X + W, Y + H, 252, 252, 250);
   DRImageFrameRect(ScreenImage, X, Y, X + W, Y + H, 1, 70, 70, 74);
@@ -1549,6 +2056,11 @@ begin
       FTaskRects[High(FTaskRects)] := R;
       FTaskWIs[High(FTaskWIs)] := WI;
     end;
+
+  { On-screen keyboard and its toggle button.  Drawn after taskbar/windows,
+    before the cursor and the IME strip, so the panel stays clickable while
+    the candidate window remains readable. }
+  DRDrawSoftKeyboard;
 
   { Software cursor: standard arrow pointer, hot spot on its tip.  Drawn
     last so it is never covered by window chrome. }

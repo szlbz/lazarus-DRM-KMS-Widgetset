@@ -275,6 +275,12 @@ var
     is reused. Curved glyphs suffer most: "y" ends up as a solid triangle
     because its two contours are filled from stale coordinates. }
   CDWLAsciiFontCache: TStringList = nil;
+  { Same idea for the main/CJK face.  WLDualTextOut used to create and free a
+    TFreeTypeFont for every caption; opening the soft keyboard paints 61 keys
+    in one frame, which meant 61 TTF loads and glyph-cache rebuilds.  One
+    instance per (path, point size) is safe because the size is part of the
+    key. }
+  CDWLMainFontCache: TStringList = nil;
 
 { Return a western font instance whose BMP cmap covers ASCII, sized exactly
   for APointSize. }
@@ -314,6 +320,36 @@ end;
 function CDWLGetAsciiFont: TFreeTypeFont;
 begin
   Result := CDWLGetAsciiFontFor(10);
+end;
+
+{ Return the configured CJK/main face for AFontPath at APointSize.  The font
+  object is owned by the cache and must NOT be freed by the caller. }
+function CDWLGetMainFontFor(const AFontPath: string;
+  APointSize: Integer): TFreeTypeFont;
+var
+  Key: string;
+  Idx: Integer;
+  F: TFreeTypeFont;
+begin
+  Result := nil;
+  if (AFontPath = '') or (APointSize <= 0) then Exit;
+  if CDWLMainFontCache = nil then
+    CDWLMainFontCache := TStringList.Create;
+  Key := AFontPath + '|' + IntToStr(APointSize);
+  Idx := CDWLMainFontCache.IndexOf(Key);
+  if Idx >= 0 then
+  begin
+    Result := TFreeTypeFont(CDWLMainFontCache.Objects[Idx]);
+    Exit;
+  end;
+  F := TFreeTypeFont.Create;
+  F.Name := AFontPath;
+  F.SizeInPoints := APointSize;
+  F.Hinted := False;
+  F.ClearType := False;
+  F.Quality := grqHighQuality;
+  CDWLMainFontCache.AddObject(Key, F);
+  Result := F;
 end;
 
 { A face that carries CJK glyphs is "CJK-first": its Latin glyphs are spaced
@@ -446,34 +482,27 @@ var
   SplitLatin: Boolean;
 begin
   if (S = '') or (AMainFontPath = '') or (ACanvas.Image = nil) then Exit;
-  MainFont := TFreeTypeFont.Create;
+  { Grayscale antialiasing instead of ClearType: the subpixel rasterizer
+    in EasyLazFreeType occasionally emits a doubled-height stem for glyphs
+    with wide outlines (capital W, y) at small sizes, which shows up as a
+    stray diagonal stroke in the title bar. Grayscale AA renders those
+    glyphs correctly and is visually indistinguishable at UI sizes. }
+  MainFont := CDWLGetMainFontFor(AMainFontPath, APointSize);
+  if MainFont = nil then Exit;
+  Drawer := TIntfFreeTypeDrawer.Create(TLazIntfImage(ACanvas.Image));
   try
-    MainFont.Name := AMainFontPath;
-    MainFont.SizeInPoints := APointSize;
-    MainFont.Hinted := False;
-    { Grayscale antialiasing instead of ClearType: the subpixel rasterizer
-      in EasyLazFreeType occasionally emits a doubled-height stem for glyphs
-      with wide outlines (capital W, y) at small sizes, which shows up as a
-      stray diagonal stroke in the title bar. Grayscale AA renders those
-      glyphs correctly and is visually indistinguishable at UI sizes. }
-    MainFont.ClearType := False;
-    MainFont.Quality := grqHighQuality;
-    Drawer := TIntfFreeTypeDrawer.Create(TLazIntfImage(ACanvas.Image));
-    try
-      SplitLatin := CDWLFontIsCJKFirst(MainFont);
-      AsciiFont := nil;
-      if SplitLatin then
-      begin
-        AsciiFont := CDWLGetAsciiFontFor(APointSize);
-        SplitLatin := AsciiFont <> nil;
-      end;
-      CDWLDrawTextRuns(Drawer, X, Y, S, MainFont, AsciiFont, AColor, SplitLatin);
-    finally
-      Drawer.Free;
+    SplitLatin := CDWLFontIsCJKFirst(MainFont);
+    AsciiFont := nil;
+    if SplitLatin then
+    begin
+      AsciiFont := CDWLGetAsciiFontFor(APointSize);
+      SplitLatin := AsciiFont <> nil;
     end;
+    CDWLDrawTextRuns(Drawer, X, Y, S, MainFont, AsciiFont, AColor, SplitLatin);
   finally
-    MainFont.Free;
+    Drawer.Free;
   end;
+  { MainFont belongs to CDWLMainFontCache; do not free it here. }
 end;
 
 { Half the pixel height of a caption line rendered with a font of
@@ -493,17 +522,9 @@ begin
   StrPCopy(LF.lfFaceName, 'default');
   FontPath := CDWidgetSet.BackendGetFontPath(LF, '');
   if FontPath = '' then Exit;
-  MetricsFont := TFreeTypeFont.Create;
-  try
-    MetricsFont.Name := FontPath;
-    MetricsFont.SizeInPoints := MulDiv(APixelHeight, 72, 96);
-    MetricsFont.Hinted := False;
-    MetricsFont.ClearType := False;
-    MetricsFont.Quality := grqHighQuality;
+  MetricsFont := CDWLGetMainFontFor(FontPath, MulDiv(APixelHeight, 72, 96));
+  if MetricsFont <> nil then
     Result := Round(MetricsFont.TextHeight('Wg')) div 2;
-  finally
-    MetricsFont.Free;
-  end;
 end;
 
 { Ascent of a face at a given point size, in pixels, using the same
@@ -516,17 +537,25 @@ var
 begin
   Result := 0;
   if (AFontPath = '') or (APointSize <= 0) then Exit;
-  MetricsFont := TFreeTypeFont.Create;
-  try
-    MetricsFont.Name := AFontPath;
-    MetricsFont.SizeInPoints := APointSize;
-    MetricsFont.Hinted := False;
-    MetricsFont.ClearType := False;
-    MetricsFont.Quality := grqHighQuality;
+  MetricsFont := CDWLGetMainFontFor(AFontPath, APointSize);
+  if MetricsFont <> nil then
     Result := Round(MetricsFont.Ascent);
-  finally
-    MetricsFont.Free;
-  end;
+end;
+
+{ Full line height (ascent + descent) of a face at APointSize, measured with
+  the same rasterisation settings as WLDualTextOut.  Together with
+  CDWLFontAscentOf this gives a real text box for vertical centring: the Y
+  passed to WLDualTextOut is a baseline, so a caption must be placed at
+  (box height - text height) div 2 + ascent, not at a fixed top + 3. }
+function CDWLFontLineHeightOf(const AFontPath: string; APointSize: Integer): Integer;
+var
+  MetricsFont: TFreeTypeFont;
+begin
+  Result := 0;
+  if (AFontPath = '') or (APointSize <= 0) then Exit;
+  MetricsFont := CDWLGetMainFontFor(AFontPath, APointSize);
+  if MetricsFont <> nil then
+    Result := Round(MetricsFont.TextHeight('Wg'));
 end;
 
 { Width in pixels of S in the face at AFontPath/APointSize, measured through
@@ -542,17 +571,9 @@ var
 begin
   Result := 0;
   if (AFontPath = '') or (S = '') or (APointSize <= 0) then Exit;
-  MetricsFont := TFreeTypeFont.Create;
-  try
-    MetricsFont.Name := AFontPath;
-    MetricsFont.SizeInPoints := APointSize;
-    MetricsFont.Hinted := False;
-    MetricsFont.ClearType := False;
-    MetricsFont.Quality := grqHighQuality;
+  MetricsFont := CDWLGetMainFontFor(AFontPath, APointSize);
+  if MetricsFont <> nil then
     Result := Round(CDWLTextWidth(MetricsFont, S));
-  finally
-    MetricsFont.Free;
-  end;
 end;
 
 { Generic TextOut replacement for customdrawn drawer methods. Those methods

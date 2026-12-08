@@ -306,8 +306,11 @@ end;
 
 procedure DRIMEToggle;
 begin
+  { Any mode switch discards an unfinished composition.  Otherwise the
+    candidate strip would still show letters typed in the old mode, e.g.
+    "sd" after pressing the soft keyboard's 中/英 key. }
+  DRIMECancel;
   DRIMEChinese := not DRIMEChinese;
-  if not DRIMEChinese then DRIMECancel;
 end;
 
 procedure DRIMECancel;
