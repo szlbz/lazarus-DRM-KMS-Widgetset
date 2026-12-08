@@ -47,6 +47,8 @@
 | 需要与 Wayland/X11 应用共存 | DRM master 独占特性导致不能简单共存 |
 
 
+
+## DRM/KMS运行条件
 ---
 ### 必需（不满足则无法运行）
 
@@ -86,7 +88,7 @@ echo liaobo | sudo -S ./drmkms_gui_demo
 echo liaobo | sudo -S systemctl start gdm3
 ```
 
-
+---
 
 下面的截图是在树莓派4 Raspberry Pi OS Lite无桌面环境运行的效果：
 <img width="2059" height="1556" alt="ED478A97E4A461BA9F696DB60995BCB2" src="https://github.com/user-attachments/assets/b4be8649-edb4-446c-993d-e33aa5fe4683" />
