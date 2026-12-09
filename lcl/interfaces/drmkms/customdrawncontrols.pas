@@ -3352,10 +3352,27 @@ procedure TCDScrollBar.MouseDown(Button: TMouseButton; Shift: TShiftState;
   X, Y: Integer);
 var
   Coord, ButtonW, Trough, Range, PosRange, ThumbSize, ThumbStart, OldPos: Integer;
-begin
-  { Defer arrow-button clicks to the inherited handler. }
-  if GetButtonFromMousePos(X, Y) <> [] then
+  Btn: TCDControlState;
+
+  procedure ArrowScroll(ADelta: Integer);
   begin
+    if ADelta = 0 then Exit;
+    OldPos := FPosition;
+    Position := FPosition + ADelta;
+    if (FPosition <> OldPos) and Assigned(FOnChangeByUser) then
+      FOnChangeByUser(Self);
+  end;
+
+begin
+  Btn := GetButtonFromMousePos(X, Y);
+  { Arrow buttons scroll by SmallChange, like Win32. The inherited chain
+    only toggles the pressed state -- it never scrolls -- so the arrows
+    must be handled here. For a vertical bar csfLeftArrow is the top
+    (decrement) and csfRightArrow the bottom (increment) button. }
+  if Btn <> [] then
+  begin
+    if csfLeftArrow in Btn then ArrowScroll(-FSmallChange)
+    else if csfRightArrow in Btn then ArrowScroll(FSmallChange);
     inherited MouseDown(Button, Shift, X, Y);
     Exit;
   end;
@@ -4994,6 +5011,11 @@ begin
       FRightScrollBar.Position := FTop;
     end;
   end;
+
+  { The corner spacer only makes sense where the two bars actually meet;
+    leaving it visible with both bars hidden pins a 17x17 gray square
+    over the frame corner (visible on the demo's list view). }
+  FSpacer.Visible := FRightScrollBar.Visible and FBottomScrollBar.Visible;
 end;
 
 procedure TCDListView.InvalidateScrollBars;

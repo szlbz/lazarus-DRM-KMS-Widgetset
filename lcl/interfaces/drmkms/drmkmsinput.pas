@@ -124,6 +124,23 @@ begin
     TSysParam(Request), TSysParam(Data)));
 end;
 
+{ EVIOCGRAB = _IOW('E', 0x90, int): exclusively grab the device.  While held,
+  the kernel routes the events only to this fd and NOT to the tty layer, so
+  characters typed in the application no longer leak into the shell behind
+  it and appear on the command line after exit.  The grab is released
+  automatically when the fd closes -- including after a crash. }
+const
+  EVIOCGRAB = $40044590;  { _IOC(WRITE=1, 'E', 0x90, 4) }
+
+procedure DRMInputGrab(AFd: cint);
+var
+  Grab: cint;
+begin
+  if AFd < 0 then Exit;
+  Grab := 1;
+  DRMInputIoctl(AFd, EVIOCGRAB, @Grab);
+end;
+
 function DRMScaleAbs(AValue, AMin, AMax, AScreenSize: LongInt): LongInt;
 var
   Range, Span: Int64;
@@ -172,12 +189,25 @@ begin
   inherited Create;
   Path := APath;
   Fd := AFd;
+  { Take the device away from the tty layer: without the grab every key
+    press reaches both this backend and the console input queue, so text
+    typed inside the application shows up in the shell after it exits. }
+  DRMInputGrab(Fd);
   ReadAbsInfo;
 end;
 
 destructor TDRMInputDevice.Destroy;
+var
+  Ungrab: cint;
 begin
-  if Fd >= 0 then FpClose(Fd);
+  if Fd >= 0 then
+  begin
+    { Explicit release for tidiness; the kernel also drops the grab when
+      the descriptor closes. }
+    Ungrab := 0;
+    DRMInputIoctl(Fd, EVIOCGRAB, @Ungrab);
+    FpClose(Fd);
+  end;
   inherited Destroy;
 end;
 
