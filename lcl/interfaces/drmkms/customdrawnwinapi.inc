@@ -2524,8 +2524,18 @@ begin
   if Bars = nil then Exit;
   Bars.StoreParams(SBStyle, ScrollInfo);
   Bar := Bars.GetBar(SBStyle);
-  if Bar <> nil then Result := Bar.Position
-  else if (ScrollInfo.fMask and SIF_POS) <> 0 then Result := ScrollInfo.nPos;
+  { LCL's TControlScrollBar.SetPosition takes our return value as the
+    authoritative FPosition. The host TScrollBar clamps Position to its own
+    Max, which CustomDrawn sets from a transient range during layout; that
+    Max can be far too small (e.g. 16, the bar thickness), so returning
+    Bar.Position silently drags LCL's position back to 16 and neither axis
+    can ever scroll to the end. LCL has already clamped nPos against its own
+    Range/FAutoRange, so echo nPos back unchanged -- exactly what a native
+    SetScrollInfo does for an in-range position. }
+  if (ScrollInfo.fMask and SIF_POS) <> 0 then
+    Result := ScrollInfo.nPos
+  else if Bar <> nil then
+    Result := Bar.Position;
 end;
 
 function TCDWidgetSet.GetScrollInfo(Handle: HWND; BarFlag: Integer;

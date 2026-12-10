@@ -74,7 +74,6 @@ type
 
     class function  GetText(const AWinControl: TWinControl; var AText: String): Boolean; override;
 
-
     class procedure SetBounds(const AWinControl: TWinControl; const ALeft, ATop, AWidth, AHeight: Integer); override;
     class procedure SetBorderStyle(const AWinControl: TWinControl; const ABorderStyle: TBorderStyle); override;
     class procedure SetChildZPosition(const AWinControl, AChild: TWinControl;
@@ -91,6 +90,8 @@ type
     class procedure Invalidate(const AWinControl: TWinControl); override;
     class procedure ScrollBy(const AWinControl: TWinControl;
       DeltaX, DeltaY: Integer); override;
+    class procedure GetPreferredSize(const AWinControl: TWinControl;
+      var PreferredWidth, PreferredHeight: integer; WithThemeSpace: Boolean); override;
     class procedure ShowHide(const AWinControl: TWinControl); override;
 
 {    class function  CanFocus(const AWinControl: TWinControl): Boolean; override;
@@ -318,6 +319,97 @@ end;
 
 class procedure TCDWSWinControl.DestroyHandle(const AWinControl: TWinControl);
 begin
+end;
+
+class procedure TCDWSWinControl.GetPreferredSize(const AWinControl: TWinControl;
+  var PreferredWidth, PreferredHeight: integer; WithThemeSpace: Boolean);
+{ TScrollingWinControl computes its scroll range from the LCL child
+  positions (CalculateAutoRanges -> GetPreferredSize ->
+  TAutoSizeCtrlData.ComputePreferredClientArea). ScrollBy above moves those
+  children for real, so after scrolling by N pixels they sit N pixels closer
+  to the origin and the measured content extent comes out N pixels too
+  small. The range then shrinks with every scroll step and the clamp in
+  TControlScrollBar.SetPosition drags the position back -- a scrollbox can be
+  dragged only a fraction of the way and never reaches its last child.
+
+  LCL takes the maximum of this widgetset value and its own child-based
+  measurement (TWinControl.CalculatePreferredSize), so reporting the content
+  extent here -- children bounds plus the scroll offset already applied to
+  them --   keeps Range stable while leaving the physical-move implementation
+  and the LCL core untouched. The hosted scrollbars are skipped: they are
+  overlays pinned to the client edges, not content.
+
+  Second job, symmetric padding. A TScrollBox whose children are laid out
+  with a leading margin (say Left=10, Top=8) looks unbalanced once it is
+  scrolled to its end: the LCL range stops at the last child edge, so at
+  maximum position that edge lands exactly on the scrollbar and the border
+  of the last child is cut by the bar. Native backends have the same
+  geometry, but there the bar lives in the non-client area so the cut is at
+  the client edge and reads as "content ends at the frame". Because the
+  hosted bar here sits *inside* the client area, the same numbers look like
+  the child is being overpainted.
+
+  Reporting "content extent + leading margin" as the preferred size makes
+  the range symmetrical: at maximum position the last child stops exactly
+  one leading margin short of the bar, so the gap the user sees at
+  position 0 (left/top) reappears at the end (right/bottom). Only applied
+  while the axis actually scrolls, so a box whose content fits keeps the
+  LCL measurement and never grows a bar out of nowhere. }
+var
+  i, iW, iH, iMinL, iMinT, PosX, PosY: Integer;
+  C: TControl;
+  Scrolled: TScrollingWinControl;
+begin
+  inherited GetPreferredSize(AWinControl, PreferredWidth, PreferredHeight, WithThemeSpace);
+  if not (AWinControl is TScrollingWinControl) then Exit;
+  Scrolled := TScrollingWinControl(AWinControl);
+  if (Scrolled.VertScrollBar = nil) or (Scrolled.HorzScrollBar = nil) then Exit;
+  PosX := Scrolled.HorzScrollBar.Position;
+  PosY := Scrolled.VertScrollBar.Position;
+  if (PosX = 0) and (PosY = 0) then
+    Exit; // nothing was moved yet, the LCL measurement is correct
+
+  iW := 0;
+  iH := 0;
+  iMinL := MaxInt;
+  iMinT := MaxInt;
+  for i := 0 to AWinControl.ControlCount - 1 do
+  begin
+    C := AWinControl.Controls[i];
+    if not (C is TWinControl) then Continue;
+    if not C.IsControlVisible then Continue;
+    if IsHostScrollBarOf(TWinControl(C), AWinControl) then Continue;
+    if C.Left < iMinL then iMinL := C.Left;
+    if C.Top < iMinT then iMinT := C.Top;
+    if C.Left + C.Width > iW then iW := C.Left + C.Width;
+    if C.Top + C.Height > iH then iH := C.Top + C.Height;
+  end;
+  Inc(iW, PosX);
+  Inc(iH, PosY);
+
+  { iMinL/iMinT are measured on moved children, so adding the offset back
+    recovers the margin the layout used at position 0.
+
+    The axis test is "position already moved" rather than
+    TControlScrollBar.IsScrollBarVisible: that property asks the widgetset
+    (GetScrollbarVisible), which CustomDrawn does not implement, so it is
+    constant False here and gated the padding away. A non-zero position
+    proves the axis scrolls, which is all this needs. }
+  if iMinL <> MaxInt then
+  begin
+    iMinL := iMinL + PosX;
+    if (PosX > 0) and (iMinL > 0) then Inc(iW, iMinL);
+  end;
+  if iMinT <> MaxInt then
+  begin
+    iMinT := iMinT + PosY;
+    if (PosY > 0) and (iMinT > 0) then Inc(iH, iMinT);
+  end;
+
+  if (PreferredWidth = 0) or (iW > PreferredWidth) then
+    PreferredWidth := iW;
+  if (PreferredHeight = 0) or (iH > PreferredHeight) then
+    PreferredHeight := iH;
 end;
 
 class procedure TCDWSWinControl.Invalidate(const AWinControl: TWinControl);

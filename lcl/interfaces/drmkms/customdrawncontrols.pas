@@ -26,6 +26,9 @@ uses
   Forms, Graphics, Controls,
   // Other LCL units are only for types
   StdCtrls, ExtCtrls, ComCtrls, Buttons, ImgList, Calendar, DateUtils,
+  // Clipboard for the Ctrl+C / Ctrl+X / Ctrl+V handling the LCL leaves to
+  // the widgetset (lcReceivesLMClearCutCopyPasteReliably is NO).
+  Clipbrd,
   //
   customdrawndrawers;
 
@@ -218,6 +221,14 @@ type
       mouse press on the bar scrolls instead of moving the caret. }
     FScrollDragging: Boolean;
     FScrollGrabOffset: Integer;
+    { Horizontal bar: same idea, dragged along X. }
+    FHorzScrollDragging: Boolean;
+    FHorzScrollGrabOffset: Integer;
+    { Mirrors TCustomMemo.ScrollBars. ssBoth / ssHorizontal / ssAuto* enable
+      the horizontal bar; anything else keeps it hidden. Defaults to enabled
+      for multiline edits because the LCL only calls SetScrollbars when the
+      property changes away from its own default. }
+    FScrollBars: TScrollStyle;
     FCaretTimer: TTimer;
     FLines: TStrings;
     FOnChange: TNotifyEvent;
@@ -239,12 +250,22 @@ type
     procedure SetText(AValue: string);
     procedure SetPasswordChar(AValue: Char);
     procedure LinesChanged(Sender: TObject);
+    { Clipboard shortcuts. Kept private so the widgetset class cannot bypass
+      the multiline-aware selection handling. }
+    procedure DoCopyToClipboard;
+    procedure DoCutToClipboard;
+    procedure DoPasteFromClipboard;
     function MousePosToCaretPos(X, Y: Integer): TPoint;
     { Metrics of the self-drawn vertical scrollbar (same geometry the
       drawer uses). Returns False when this control has no scrollbar. }
     function ScrollBarMetrics(out ATrackTop, ATrackH, AThumbTop,
       AThumbH: Integer): Boolean;
     procedure ScrollBarMoveThumb(AThumbTop, ATrackTop, ATrackH, AThumbH: Integer);
+    { Same pair for the horizontal bar (track left/width, thumb left/width). }
+    function HorzScrollBarMetrics(out ATrackLeft, ATrackW, AThumbLeft,
+      AThumbW: Integer): Boolean;
+    procedure HorzScrollBarMoveThumb(AThumbLeft, ATrackLeft, ATrackW,
+      AThumbW: Integer);
   protected
     FEditState: TCDEditStateEx; // Points to the same object as FStateEx, so don't Free!
     function GetControlId: TCDControlID; override;
@@ -284,6 +305,17 @@ type
     function GetSelLength: Integer;
     procedure SetSelStartX(ANewX: Integer);
     procedure SetSelLength(ANewLength: Integer);
+    { Replace the selection with AText, at the caret when nothing is
+      selected. Multiline aware: embedded line breaks split Lines. This is
+      the entry point TCDWSCustomEdit.SetSelText delegates to, so paste
+      (Ctrl+V, SelText := Clipboard) lands where the caret is instead of
+      being spliced into the whole-text byte stream. }
+    procedure DoSetSelText(const AText: string);
+    { The current selection as text, so Copy/Cut can hand it to the
+      clipboard without going through the LCL's whole-text GetSelText. }
+    function GetSelText: string;
+    { TCustomMemo.ScrollBars mirror; enables/disables the horizontal bar. }
+    procedure SetScrollBars(AValue: TScrollStyle);
     property CaretPos: TPoint read GetCaretPos write SetCaretPost;
     // IME pre-edit text. Drawn inline at the caret with an underline
     // but NOT inserted into Lines until the IME commits. Setter
@@ -1168,6 +1200,15 @@ implementation
 const
   sTABSHEET_DEFAULT_NAME = 'CTabSheet';
 
+  { Memo scroll bar geometry. Must stay in sync with the drawer
+    (customdrawn_common.pas DrawEdit) and with DrawScrollBar itself: 17 px
+    wide bars with 17 px arrow buttons at either end, 16 px minimum thumb.
+    Declared here, before the first user, because the edit methods below need
+    it for hit-testing and for the text-area width. }
+  CD_SCROLLBAR_WIDTH     = 17;
+  CD_SCROLLBAR_TRACK_TOP = 17;
+  CD_SCROLLBAR_MIN_THUMB = 16;
+
 { TCDControl }
 
 procedure TCDControl.CalculatePreferredSize(var PreferredWidth,
@@ -1976,10 +2017,13 @@ procedure TCDEdit.DoManageVisibleTextStart;
 var
   lVisibleText, lLineText: String;
   lVisibleTextCharCount: Integer;
-  lAvailableWidth: Integer;
+  lAvailableWidth, lMaxStartY, lVisibleLines: Integer;
+  i, lAcc: Integer;
 begin
   // Moved to the left and we need to adjust the text start
   FEditState.VisibleTextStart.X := Min(FEditState.CaretPos.X+1, FEditState.VisibleTextStart.X);
+  if FEditState.VisibleTextStart.X < 1 then
+    FEditState.VisibleTextStart.X := 1;
 
   // Moved to the right and we need to adjust the text start
   lLineText := GetCurrentLine();
@@ -1987,14 +2031,49 @@ begin
   lAvailableWidth := Width
    - FDrawer.GetMeasures(TCDEDIT_LEFT_TEXT_SPACING)
    - FDrawer.GetMeasures(TCDEDIT_RIGHT_TEXT_SPACING);
-  lVisibleTextCharCount := Canvas.TextFitInfo(lVisibleText, lAvailableWidth);
+  { The text area ends where the vertical bar begins. Measuring against the
+    full Width let the caret scroll into the strip hidden under the bar. }
+  if FEditState.VertBarVisible then
+    Dec(lAvailableWidth, CD_SCROLLBAR_WIDTH);
+  if lAvailableWidth < 1 then lAvailableWidth := 1;
+  { Measure glyph by glyph. Canvas.TextFitInfo goes through the widgetset's
+    GetTextExtentExPoint, which for this backend returns a useless count (see
+    the same note in DrawEdit), so the caret used to scroll with a bogus
+    "how many characters fit" number. }
+  Canvas.Font := Font;
+  lVisibleTextCharCount := 0;
+  lAcc := 0;
+  for i := 1 to UTF8Length(lVisibleText) do
+  begin
+    lAcc := lAcc + Canvas.TextWidth(UTF8Copy(lVisibleText, i, 1));
+    if lAcc > lAvailableWidth then Break;
+    lVisibleTextCharCount := i;
+  end;
+  if lVisibleTextCharCount < 1 then lVisibleTextCharCount := 1;
   FEditState.VisibleTextStart.X := Max(FEditState.CaretPos.X-lVisibleTextCharCount+1, FEditState.VisibleTextStart.X);
+  if FEditState.MaxVisibleTextStartX > 0 then
+    FEditState.VisibleTextStart.X := Min(FEditState.VisibleTextStart.X,
+                                        FEditState.MaxVisibleTextStartX);
+  if FEditState.VisibleTextStart.X < 1 then
+    FEditState.VisibleTextStart.X := 1;
 
   // Moved upwards and we need to adjust the text start
   FEditState.VisibleTextStart.Y := Min(FEditState.CaretPos.Y, FEditState.VisibleTextStart.Y);
 
-  // Moved downwards and we need to adjust the text start
-  FEditState.VisibleTextStart.Y := Max(FEditState.CaretPos.Y-FEditState.FullyVisibleLinesCount, FEditState.VisibleTextStart.Y);
+  { Moved downwards: the caret line has to become the LAST FULLY VISIBLE line,
+    so the offset is CaretPos.Y - VisibleLines + 1. The old "- VisibleLines"
+    left the caret on the partially visible line under the fold, which is why
+    walking to the end with the arrow keys did not show the last line the same
+    way dragging the thumb to the bottom did. }
+  lVisibleLines := FEditState.FullyVisibleLinesCount;
+  if lVisibleLines < 1 then lVisibleLines := 1;
+  FEditState.VisibleTextStart.Y := Max(FEditState.CaretPos.Y-lVisibleLines+1, FEditState.VisibleTextStart.Y);
+  lMaxStartY := FEditState.Lines.Count - lVisibleLines;
+  if lMaxStartY < 0 then lMaxStartY := 0;
+  if FEditState.VisibleTextStart.Y > lMaxStartY then
+    FEditState.VisibleTextStart.Y := lMaxStartY;
+  if FEditState.VisibleTextStart.Y < 0 then
+    FEditState.VisibleTextStart.Y := 0;
 
   // Impose limits in the caret too
   FEditState.CaretPos.X := Min(FEditState.CaretPos.X, UTF8Length(lLineText));
@@ -2017,7 +2096,10 @@ begin
   if lLines = 0 then
     lLines := IfThen(WheelDelta > 0, 1, -1);
 
-  lMaxStart := FEditState.Lines.Count - 1 - FEditState.FullyVisibleLinesCount;
+  { Last legal first visible line: the ones that still fill the viewport.
+    "Count - 1 - visible" allowed one extra line, leaving a blank line at the
+    bottom that the scrollbar drag did not produce. }
+  lMaxStart := FEditState.Lines.Count - FEditState.FullyVisibleLinesCount;
   if lMaxStart < 0 then lMaxStart := 0;
   FEditState.VisibleTextStart.Y := FEditState.VisibleTextStart.Y - lLines;
   if FEditState.VisibleTextStart.Y < 0 then FEditState.VisibleTextStart.Y := 0;
@@ -2029,24 +2111,16 @@ begin
   if FEditState.CaretPos.Y < FEditState.VisibleTextStart.Y then
     FEditState.CaretPos.Y := FEditState.VisibleTextStart.Y;
   if FEditState.CaretPos.Y > FEditState.VisibleTextStart.Y
-     + FEditState.FullyVisibleLinesCount then
+     + FEditState.FullyVisibleLinesCount - 1 then
     FEditState.CaretPos.Y := FEditState.VisibleTextStart.Y
-     + FEditState.FullyVisibleLinesCount;
+     + FEditState.FullyVisibleLinesCount - 1;
 
   Invalidate;
   Result := True;
 end;
 
-{ Vertical scrollbar geometry. Must stay in sync with the drawing code in
-  TCDDrawerCommon.DrawEdit (customdrawn_common.pas): 12px wide bar, 2px
-  inset, thumb at least 16px tall. }
-const
-  { Memo's vertical scroll bar now uses the same DrawScrollBar routine as
-    TListBox: 17 px wide, with 17 px up/down buttons at either end. Keep
-    the hit-test and thumb metrics in sync with that geometry. }
-  CD_SCROLLBAR_WIDTH     = 17;
-  CD_SCROLLBAR_TRACK_TOP = 17;
-  CD_SCROLLBAR_MIN_THUMB = 16;
+{ Vertical scrollbar geometry; the constants live near the top of the
+  implementation section because the edit methods there need them too. }
 
 function TCDEdit.ScrollBarMetrics(out ATrackTop, ATrackH, AThumbTop,
   AThumbH: Integer): Boolean;
@@ -2067,6 +2141,10 @@ begin
   lVisible := FEditState.FullyVisibleLinesCount;
   if lVisible <= 0 then Exit;
   ATrackH := ClientHeight - 2 * CD_SCROLLBAR_TRACK_TOP;
+  { The vertical bar stops above the horizontal one; its track must shrink by
+    exactly that strip or the bottom arrow ends up under the horizontal bar. }
+  if FEditState.HorzBarVisible then
+    Dec(ATrackH, CD_SCROLLBAR_WIDTH);
   if ATrackH < 8 then Exit;
   AThumbH := (ATrackH * lVisible) div lLines;
   if AThumbH < CD_SCROLLBAR_MIN_THUMB then AThumbH := CD_SCROLLBAR_MIN_THUMB;
@@ -2098,8 +2176,70 @@ begin
     press scrolls the view straight back. }
   if FEditState.CaretPos.Y < lNewStart then
     FEditState.CaretPos.Y := lNewStart;
-  if FEditState.CaretPos.Y > lNewStart + lVisible then
-    FEditState.CaretPos.Y := lNewStart + lVisible;
+  if FEditState.CaretPos.Y > lNewStart + lVisible - 1 then
+    FEditState.CaretPos.Y := lNewStart + lVisible - 1;
+  DoManageVisibleTextStart;
+  Invalidate;
+end;
+
+{ Horizontal bar geometry. Mirrors the vertical one: 17 px arrow buttons at
+  each end, thumb proportional to VisibleCharsCount / LongestCharsCount, and
+  the track stops left of the vertical bar's strip. }
+
+function TCDEdit.HorzScrollBarMetrics(out ATrackLeft, ATrackW, AThumbLeft,
+  AThumbW: Integer): Boolean;
+var
+  lTotal, lVisible, lMaxStartX: Integer;
+begin
+  Result := False;
+  ATrackLeft := CD_SCROLLBAR_TRACK_TOP;
+  ATrackW := 0;
+  AThumbLeft := ATrackLeft;
+  AThumbW := 0;
+  if FEditState = nil then Exit;
+  if not FEditState.HorzBarVisible then Exit;
+  lTotal := FEditState.LongestCharsCount;
+  lVisible := FEditState.VisibleCharsCount;
+  if (lTotal < 1) or (lVisible < 1) then Exit;
+  ATrackW := ClientWidth - 2 * CD_SCROLLBAR_TRACK_TOP;
+  if FEditState.VertBarVisible then
+    Dec(ATrackW, CD_SCROLLBAR_WIDTH);
+  if ATrackW < 8 then Exit;
+  AThumbW := (ATrackW * lVisible) div lTotal;
+  if AThumbW < CD_SCROLLBAR_MIN_THUMB then AThumbW := CD_SCROLLBAR_MIN_THUMB;
+  if AThumbW > ATrackW then AThumbW := ATrackW;
+  lMaxStartX := FEditState.MaxVisibleTextStartX;
+  if lMaxStartX < 2 then lMaxStartX := 2;
+  AThumbLeft := ATrackLeft + (ATrackW - AThumbW) *
+                (FEditState.VisibleTextStart.X - 1) div (lMaxStartX - 1);
+  Result := True;
+end;
+
+procedure TCDEdit.HorzScrollBarMoveThumb(AThumbLeft, ATrackLeft, ATrackW,
+  AThumbW: Integer);
+var
+  lRange, lMaxStartX, lNewStart, lLineLen: Integer;
+begin
+  if FEditState = nil then Exit;
+  lMaxStartX := FEditState.MaxVisibleTextStartX;
+  if lMaxStartX < 2 then Exit;
+  lRange := ATrackW - AThumbW;
+  if lRange < 1 then Exit;
+  lNewStart := 1 + (AThumbLeft - ATrackLeft) * (lMaxStartX - 1) div lRange;
+  if lNewStart < 1 then lNewStart := 1;
+  if lNewStart > lMaxStartX then lNewStart := lMaxStartX;
+  if lNewStart = FEditState.VisibleTextStart.X then Exit;
+  FEditState.VisibleTextStart.X := lNewStart;
+  { Keep the caret inside the new window so typing does not happen off
+    screen -- but never push it past the end of its own (possibly shorter)
+    line. }
+  if FEditState.CaretPos.X < lNewStart - 1 then
+    FEditState.CaretPos.X := lNewStart - 1;
+  if FEditState.CaretPos.X > lNewStart - 1 + FEditState.VisibleCharsCount then
+    FEditState.CaretPos.X := lNewStart - 1 + FEditState.VisibleCharsCount;
+  lLineLen := UTF8Length(GetCurrentLine());
+  if FEditState.CaretPos.X > lLineLen then
+    FEditState.CaretPos.X := lLineLen;
   Invalidate;
 end;
 
@@ -2123,11 +2263,15 @@ begin
   // Find the best Y position
   lPos := Y - FDrawer.GetMeasures(TCDEDIT_TOP_TEXT_SPACING);
   Result.Y := lPos div FEditState.LineHeight;
-  Result.Y := Min(Result.Y, FEditState.FullyVisibleLinesCount);
+  { Y is measured inside the viewport, so the scrolled origin must be added
+    back -- without this a click in a scrolled memo put the caret on the line
+    with that index from the top of the *document*, not from the top of the
+    visible area (off by VisibleTextStart.Y lines). }
+  Result.Y := Result.Y + FEditState.VisibleTextStart.Y;
   Result.Y := Min(Result.Y, FEditState.Lines.Count-1);
   if Result.Y < 0 then
   begin
-    Result.X := 1;
+    Result.X := 0;
     Result.Y := 0;
     Exit;
   end;
@@ -2191,9 +2335,37 @@ procedure TCDEdit.KeyDown(var Key: word; Shift: TShiftState);
 var
   lLeftText, lRightText, lOldText: String;
   lOldTextLength: PtrInt;
+  lPrevLineLen: PtrInt;
   lKeyWasProcessed: Boolean = True;
 begin
   inherited KeyDown(Key, Shift);
+
+  { Clipboard / select-all shortcuts. The LCL does not synthesise these for
+    custom drawn edits (lcReceivesLMClearCutCopyPasteReliably is NO), so
+    drawing the text ourselves means handling them ourselves. Ctrl+V in a
+    Memo previously did nothing at all; the only paths left were the LCL's
+    PasteFromClipboard, which spliced by whole-text offset -- see
+    GetSelStartX for why that landed on the wrong line. }
+  if Shift = [ssCtrl] then
+  begin
+    case Key of
+    VK_A:
+    begin
+      FEditState.SelStart.X := 0;
+      FEditState.SelStart.Y := FEditState.CaretPos.Y;
+      FEditState.SelLength := UTF8Length(GetCurrentLine());
+      FEditState.CaretPos.X := FEditState.SelLength;
+      FEditState.EventArrived := True;
+      FEditState.CaretIsVisible := True;
+      Invalidate;
+      Key := 0;
+      Exit;
+    end;
+    VK_C: begin DoCopyToClipboard; Key := 0; Exit; end;
+    VK_X: begin DoCutToClipboard; Key := 0; Exit; end;
+    VK_V: begin DoPasteFromClipboard; Key := 0; Exit; end;
+    end;
+  end;
 
   lOldText := GetCurrentLine();
   lOldTextLength := UTF8Length(lOldText);
@@ -2215,6 +2387,23 @@ begin
       Dec(FEditState.CaretPos.X);
       DoManageVisibleTextStart();
       Invalidate;
+    end
+    // Backspace at the start of a non-first line: join this line with the
+    // previous one (delete the line break). Without it the caret simply
+    // sits at X=0 and the branch above does nothing, so Backspace appears
+    // dead at the start of every Memo line.
+    else if MultiLine and (FEditState.CaretPos.Y > 0) then
+    begin
+      lLeftText := FLines.Strings[FEditState.CaretPos.Y - 1];
+      lPrevLineLen := UTF8Length(lLeftText);
+      FLines.Strings[FEditState.CaretPos.Y - 1] := lLeftText + lOldText;
+      FLines.Delete(FEditState.CaretPos.Y);
+      Dec(FEditState.CaretPos.Y);
+      FEditState.CaretPos.X := lPrevLineLen;
+      DoChange;
+      DoManageVisibleTextStart();
+      FEditState.EventArrived := True;
+      Invalidate;
     end;
   end;
   // DEL
@@ -2229,6 +2418,19 @@ begin
       lLeftText := UTF8Copy(lOldText, 1, FEditState.CaretPos.X);
       lRightText := UTF8Copy(lOldText, FEditState.CaretPos.X+2, lOldTextLength);
       SetCurrentLine(lLeftText + lRightText);
+      Invalidate;
+    end
+    // Del at the end of a line that has a successor: pull the next line up
+    // into this one (delete the line break). Symmetric with the Backspace-at-
+    // line-start branch above; without it Del looked dead at every line end.
+    else if MultiLine and (FEditState.CaretPos.Y < FLines.Count - 1) then
+    begin
+      FLines.Strings[FEditState.CaretPos.Y] :=
+        lOldText + FLines.Strings[FEditState.CaretPos.Y + 1];
+      FLines.Delete(FEditState.CaretPos.Y + 1);
+      FEditState.EventArrived := True;
+      DoChange;
+      DoManageVisibleTextStart;
       Invalidate;
     end;
   end;
@@ -2478,12 +2680,32 @@ procedure TCDEdit.MouseDown(Button: TMouseButton; Shift: TShiftState; X,
   Y: integer);
 var
   lTrackTop, lTrackH, lThumbTop, lThumbH: Integer;
+  lTrackLeft, lTrackW, lThumbLeft, lThumbW: Integer;
 begin
   inherited MouseDown(Button, Shift, X, Y);
+
+  { Horizontal bar first: it occupies the bottom strip, and when both bars
+    exist the corner belongs to neither (the horizontal track stops left of
+    the vertical strip, so a click there is simply ignored). }
+  if (Button = mbLeft) and (Y >= ClientHeight - CD_SCROLLBAR_WIDTH)
+     and HorzScrollBarMetrics(lTrackLeft, lTrackW, lThumbLeft, lThumbW) then
+  begin
+    FHorzScrollDragging := True;
+    if (X >= lThumbLeft) and (X < lThumbLeft + lThumbW) then
+      FHorzScrollGrabOffset := X - lThumbLeft
+    else
+    begin
+      FHorzScrollGrabOffset := lThumbW div 2;
+      HorzScrollBarMoveThumb(X - FHorzScrollGrabOffset, lTrackLeft, lTrackW, lThumbW);
+    end;
+    Exit;
+  end;
 
   { Press on the self-drawn scrollbar: grab / jump the thumb instead of
     moving the caret into the (hidden) text at that position. }
   if (Button = mbLeft) and (X >= ClientWidth - CD_SCROLLBAR_WIDTH)
+     and ((not FEditState.HorzBarVisible)
+          or (Y < ClientHeight - CD_SCROLLBAR_WIDTH))
      and ScrollBarMetrics(lTrackTop, lTrackH, lThumbTop, lThumbH) then
   begin
     FScrollDragging := True;
@@ -2513,8 +2735,16 @@ end;
 procedure TCDEdit.MouseMove(Shift: TShiftState; X, Y: integer);
 var
   lTrackTop, lTrackH, lThumbTop, lThumbH: Integer;
+  lTrackLeft, lTrackW, lThumbLeft, lThumbW: Integer;
 begin
   inherited MouseMove(Shift, X, Y);
+
+  if FHorzScrollDragging then
+  begin
+    if HorzScrollBarMetrics(lTrackLeft, lTrackW, lThumbLeft, lThumbW) then
+      HorzScrollBarMoveThumb(X - FHorzScrollGrabOffset, lTrackLeft, lTrackW, lThumbW);
+    Exit;
+  end;
 
   if FScrollDragging then
   begin
@@ -2538,6 +2768,11 @@ procedure TCDEdit.MouseUp(Button: TMouseButton; Shift: TShiftState; X,
   Y: integer);
 begin
   inherited MouseUp(Button, Shift, X, Y);
+  if FHorzScrollDragging then
+  begin
+    FHorzScrollDragging := False;
+    Exit;
+  end;
   if FScrollDragging then
   begin
     FScrollDragging := False;
@@ -2584,6 +2819,10 @@ begin
   FEditState.VisibleTextStart := Point(1, 0);
   FEditState.Lines := FLines;
   FEditState.PasswordChar := #0;
+  { The horizontal bar is "auto" until the LCL says otherwise: it only
+    appears when a line is actually wider than the text area. SetScrollBars
+    narrows this down when TCustomMemo.ScrollBars is ssVertical/ssNone. }
+  FEditState.WantHorzBar := True;
 
   // Caret code
   FCaretTimer := TTimer.Create(Self);
@@ -2660,22 +2899,44 @@ begin
   lLineHeight := Canvas.TextHeight('Wg');
   if lLineHeight <= 0 then lLineHeight := 16;
   Result := Rect(lCaretX,
-                 FEditState.CaretPos.Y * lLineHeight,
+                 (FEditState.CaretPos.Y - FEditState.VisibleTextStart.Y) * lLineHeight,
                  lCaretX + 1,
-                 (FEditState.CaretPos.Y + 1) * lLineHeight);
+                 (FEditState.CaretPos.Y - FEditState.VisibleTextStart.Y + 1) * lLineHeight);
 end;
 
 function TCDEdit.GetSelStartX: Integer;
+var
+  lY, lX, i: Integer;
 begin
   { LCL's TCustomEdit.SelStart contract is the leftmost edge of the
     selection, or the caret position when there is no selection.
     Internally FEditState.SelStart.X is only the selection anchor; it
     can be stale after normal caret motion. }
   if FEditState.SelLength = 0 then
-    Exit(FEditState.CaretPos.X);
-  Result := FEditState.SelStart.X;
-  if FEditState.SelLength < 0 then
-    Result := Result + FEditState.SelLength;
+  begin
+    lY := FEditState.CaretPos.Y;
+    lX := FEditState.CaretPos.X;
+  end
+  else
+  begin
+    lY := FEditState.SelStart.Y;
+    lX := FEditState.SelStart.X;
+    if FEditState.SelLength < 0 then
+      lX := lX + FEditState.SelLength;
+  end;
+  if not MultiLine then
+    Exit(lX);
+
+  { A memo's SelStart is an offset into the WHOLE text, not into the current
+    line. Reporting the column made every LCL-side helper that works on Text
+    (GetSelText, TWSCustomEdit.SetSelText, ClearSelection, ...) splice at the
+    wrong place -- e.g. pasting on line 3 inserted into line 1. Count one
+    character per line break, which is what TStrings.Text produces. }
+  Result := lX;
+  if lY > FLines.Count - 1 then lY := FLines.Count - 1;
+  for i := 0 to lY - 1 do
+    Inc(Result, UTF8Length(FLines.Strings[i]) + 1);
+  if Result < 0 then Result := 0;
 end;
 
 function TCDEdit.GetSelLength: Integer;
@@ -2685,11 +2946,181 @@ begin
 end;
 
 procedure TCDEdit.SetSelStartX(ANewX: Integer);
+var
+  i, lLen: Integer;
 begin
+  if MultiLine then
+  begin
+    { Inverse of GetSelStartX: walk the lines until the offset fits. }
+    if ANewX < 0 then ANewX := 0;
+    i := 0;
+    while (i < FLines.Count - 1) do
+    begin
+      lLen := UTF8Length(FLines.Strings[i]);
+      if ANewX <= lLen then Break;
+      Dec(ANewX, lLen + 1);
+      Inc(i);
+    end;
+    if (FLines.Count > 0) and (ANewX > UTF8Length(FLines.Strings[i])) then
+      ANewX := UTF8Length(FLines.Strings[i]);
+    FEditState.SelStart.Y := i;
+    FEditState.SelStart.X := ANewX;
+    if FEditState.SelLength = 0 then
+    begin
+      FEditState.CaretPos.X := ANewX;
+      FEditState.CaretPos.Y := i;
+      DoManageVisibleTextStart;
+    end;
+    Invalidate;
+    Exit;
+  end;
   if FEditState.SelStart.X = ANewX then Exit;
   FEditState.SelStart.X := ANewX;
   if FEditState.SelLength = 0 then
     FEditState.CaretPos.X := ANewX;
+  Invalidate;
+end;
+
+function TCDEdit.GetSelText: string;
+var
+  lLine: String;
+  lLeft, lLen, lY: Integer;
+begin
+  Result := '';
+  if not IsSomethingSelected then Exit;
+  lY := FEditState.SelStart.Y;
+  if (lY < 0) or (lY >= FLines.Count) then Exit;
+  lLine := FLines.Strings[lY];
+  lLeft := FEditState.SelStart.X;
+  if FEditState.SelLength < 0 then
+    Inc(lLeft, FEditState.SelLength);
+  if lLeft < 0 then lLeft := 0;
+  lLen := Abs(FEditState.SelLength);
+  Result := UTF8Copy(lLine, lLeft + 1, lLen);
+end;
+
+procedure TCDEdit.DoSetSelText(const AText: string);
+var
+  lParts: TStringList;
+  lLine, lHead, lTail: String;
+  i, lY, lLast: Integer;
+begin
+  if AText = '' then
+  begin
+    DoDeleteSelection;
+    DoManageVisibleTextStart;
+    FEditState.EventArrived := True;
+    Invalidate;
+    Exit;
+  end;
+
+  if FLines.Count = 0 then
+  begin
+    FLines.Add('');
+    FEditState.CaretPos := Point(0, 0);
+    FEditState.VisibleTextStart := Point(1, 0);
+  end;
+
+  // Remove whatever is selected first so the caret marks the insert point.
+  if IsSomethingSelected then
+  begin
+    DoDeleteSelection;
+    DoManageVisibleTextStart;
+  end;
+
+  lY := FEditState.CaretPos.Y;
+  if lY > FLines.Count - 1 then lY := FLines.Count - 1;
+  if lY < 0 then lY := 0;
+  lLine := FLines.Strings[lY];
+  lHead := UTF8Copy(lLine, 1, FEditState.CaretPos.X);
+  lTail := UTF8Copy(lLine, FEditState.CaretPos.X + 1, MaxInt);
+
+  // Single line destination: strip the breaks instead of introducing them.
+  if not MultiLine then
+  begin
+    lHead := lHead + StringReplace(
+      StringReplace(AText, #13, '', [rfReplaceAll]), #10, '', [rfReplaceAll]);
+    FLines.Strings[lY] := lHead + lTail;
+    FEditState.CaretPos := Point(UTF8Length(lHead), lY);
+    FEditState.EventArrived := True;
+    DoManageVisibleTextStart;
+    DoChange;
+    Invalidate;
+    Exit;
+  end;
+
+  lParts := TStringList.Create;
+  try
+    lParts.Text := AText;   // handles #13#10, #10 and #13
+    if lParts.Count = 0 then lParts.Add('');
+
+    if lParts.Count = 1 then
+    begin
+      { No line break in the pasted text: stay on this line. The general
+        branch below would split it into two lines (head+text and text+tail). }
+      FLines.Strings[lY] := lHead + lParts.Strings[0] + lTail;
+      FEditState.CaretPos := Point(UTF8Length(lHead + lParts.Strings[0]), lY);
+    end
+    else
+    begin
+      FLines.Strings[lY] := lHead + lParts.Strings[0];
+      for i := 1 to lParts.Count - 2 do
+        FLines.Insert(lY + i, lParts.Strings[i]);
+      lLast := lY + lParts.Count - 1;
+      FLines.Insert(lLast, lParts.Strings[lParts.Count - 1] + lTail);
+      FEditState.CaretPos := Point(UTF8Length(lParts.Strings[lParts.Count - 1]), lLast);
+    end;
+  finally
+    lParts.Free;
+  end;
+  FEditState.SelLength := 0;
+  FEditState.SelStart := FEditState.CaretPos;
+  FEditState.EventArrived := True;
+  FEditState.CaretIsVisible := True;
+  DoManageVisibleTextStart;
+  DoChange;
+  Invalidate;
+end;
+
+procedure TCDEdit.DoCopyToClipboard;
+var
+  S: String;
+begin
+  S := GetSelText;
+  if S <> '' then
+    Clipboard.AsText := S;
+end;
+
+procedure TCDEdit.DoCutToClipboard;
+begin
+  if FReadOnly then Exit;
+  if not IsSomethingSelected then Exit;
+  DoCopyToClipboard;
+  DoDeleteSelection;
+  FEditState.EventArrived := True;
+  DoManageVisibleTextStart;
+  DoChange;
+  Invalidate;
+end;
+
+procedure TCDEdit.DoPasteFromClipboard;
+var
+  S: String;
+begin
+  if FReadOnly then Exit;
+  S := Clipboard.AsText;
+  if S = '' then Exit;
+  DoSetSelText(S);
+end;
+
+procedure TCDEdit.SetScrollBars(AValue: TScrollStyle);
+begin
+  if FScrollBars = AValue then Exit;
+  FScrollBars := AValue;
+  FEditState.WantHorzBar :=
+    (AValue in [ssBoth, ssHorizontal, ssAutoBoth, ssAutoHorizontal])
+    or (AValue = ssNone);   // ssNone on a memo means "auto" here: the bar only
+                            // appears when the text is actually wider
   Invalidate;
 end;
 

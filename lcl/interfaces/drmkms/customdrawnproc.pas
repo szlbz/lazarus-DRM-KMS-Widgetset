@@ -91,6 +91,13 @@ type
     NativeHandle: HWND;
     //
     LastMouseDownControl: TWinControl; // Stores the control which should receive the next MouseUp
+    { Double-click synthesis. This backend delivers LM_LBUTTONDOWN only;
+      LCL relies on LM_LBUTTONDBLCLK for OnDblClick (file dialogs, list
+      boxes, ...). Keep the previous press so a second press on the same
+      control within the system double-click interval can be reported. }
+    LastClickControl: TWinControl;
+    LastClickTime: LongWord;
+    LastClickX, LastClickY: Integer;
     FocusedControl: TWinControl; // The control focused in the form
     FocusedIntfControl: TWinControl; // The intf control focused in the form
     LayoutAutoAdjusted: Boolean; // Indicates if the form layout was already auto-adjusted once
@@ -220,6 +227,7 @@ procedure RenderForm(var AImage: TLazIntfImage;
   var ACanvas: TLazCanvas; AForm: TCustomForm);
 function FindControlWhichReceivedEvent(AForm: TCustomForm;
   AControlsList: TFPList; AX, AY: Integer): TWinControl;
+function IsHostScrollBarOf(AControl, AParent: TWinControl): Boolean;
 function FindControlPositionRelativeToTheForm(ALCLControl: TWinControl; AConsiderScrolling: Boolean = False): TPoint;
 function FormPosToControlPos(ALCLControl: TWinControl; AX, AY: Integer): TPoint;
 
@@ -966,6 +974,21 @@ begin
       Exit;
     end;
   end;
+end;
+
+function IsHostScrollBarOf(AControl, AParent: TWinControl): Boolean;
+{ True when AControl is one of the scrollbars TCDScrollBars hosts inside
+  AParent's client area. Those bars are pinned to the client edges: they
+  neither move with AParent's scroll offset nor count as content. }
+var
+  Bars: TCDScrollBars;
+begin
+  Result := False;
+  if (AControl = nil) or (AParent = nil) then Exit;
+  if not AParent.HandleAllocated then Exit;
+  Bars := FindScrollBars(AParent.Handle);
+  if Bars = nil then Exit;
+  Result := (AControl = Bars.GetBar(SB_HORZ)) or (AControl = Bars.GetBar(SB_VERT));
 end;
 
 function FindControlPositionRelativeToTheForm(ALCLControl: TWinControl; AConsiderScrolling: Boolean = False): TPoint;

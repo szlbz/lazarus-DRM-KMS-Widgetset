@@ -188,6 +188,12 @@ type
     class procedure Cut(const ACustomEdit: TCustomEdit); override;
     class procedure Copy(const ACustomEdit: TCustomEdit); override;
     class procedure Paste(const ACustomEdit: TCustomEdit); override;
+    { Required for a Memo: the inherited implementation rebuilds the whole
+      Text from a single offset, which for multi-line text splices at the
+      wrong line (and, with the old column-based SelStart, into line 1).
+      Delegate to the control, which works in line/column. }
+    class procedure SetSelText(const ACustomEdit: TCustomEdit;
+      const NewSelText: string); override;
 
 {  class procedure SetBiDiMode(const AWinControl: TWinControl; UseRightToLeftAlign, UseRightToLeftReading, UseRightToLeftScrollBar : Boolean); override;
   class procedure SetBorderStyle(const AWinControl: TWinControl; const ABorderStyle: TBorderStyle); override;
@@ -245,8 +251,29 @@ type
     class procedure AppendText(const ACustomMemo: TCustomMemo; const AText: string); override;
     class function GetStrings(const ACustomMemo: TCustomMemo): TStrings; override;
     class procedure FreeStrings(var AStrings: TStrings); override;
+    { TCustomMemo.ScrollBars is forwarded here, so the drawer knows whether a
+      horizontal bar is allowed. It used to be a no-op, which is why a memo
+      with text wider than its viewport never showed a horizontal bar. }
+    class procedure SetScrollbars(const ACustomMemo: TCustomMemo;
+      const NewScrollbars: TScrollStyle); override;
+    { TWSCustomMemo descends from TWSCustomEdit, NOT from TCDWSCustomEdit,
+      so the overrides above are invisible here and the base class rebuilt the
+      whole Text on every paste. Forward explicitly. }
+    class procedure SetSelText(const ACustomEdit: TCustomEdit;
+      const NewSelText: string); override;
+    { Same reason: selection and caret access have to be forwarded, otherwise
+      TCustomMemo.SetCaretPos silently did nothing (base class is empty) and
+      every paste landed on line 1. }
+    class function GetCaretPos(const ACustomEdit: TCustomEdit): TPoint; override;
+    class procedure SetCaretPos(const ACustomEdit: TCustomEdit;
+      const NewPos: TPoint); override;
+    class function GetSelStart(const ACustomEdit: TCustomEdit): integer; override;
+    class procedure SetSelStart(const ACustomEdit: TCustomEdit;
+      NewStart: integer); override;
+    class function GetSelLength(const ACustomEdit: TCustomEdit): integer; override;
+    class procedure SetSelLength(const ACustomEdit: TCustomEdit;
+      NewLength: integer); override;
 {    class procedure SetAlignment(const ACustomEdit: TCustomEdit; const AAlignment: TAlignment); override;
-    class procedure SetScrollbars(const ACustomMemo: TCustomMemo; const NewScrollbars: TScrollStyle); override;
     class procedure SetWantReturns(const ACustomMemo: TCustomMemo; const NewWantReturns: boolean); override;
     class procedure SetWantTabs(const ACustomMemo: TCustomMemo; const NewWantTabs: boolean); override;
     class procedure SetWordWrap(const ACustomMemo: TCustomMemo; const NewWordWrap: boolean); override;}
@@ -496,6 +523,56 @@ end;
 class procedure TCDWSCustomMemo.FreeStrings(var AStrings: TStrings);
 begin
   // Don't free it in the WS!
+end;
+
+class procedure TCDWSCustomMemo.SetScrollbars(const ACustomMemo: TCustomMemo;
+  const NewScrollbars: TScrollStyle);
+var
+  lCDControl: TCDIntfEdit;
+begin
+  if not WSCheckHandleAllocated(ACustomMemo, 'SetScrollbars') then Exit;
+  lCDControl := TCDIntfEdit(TCDWinControl(ACustomMemo.Handle).CDControl);
+  if lCDControl = nil then Exit;
+  lCDControl.SetScrollBars(NewScrollbars);
+end;
+
+class procedure TCDWSCustomMemo.SetSelText(const ACustomEdit: TCustomEdit;
+  const NewSelText: string);
+begin
+  TCDWSCustomEdit.SetSelText(ACustomEdit, NewSelText);
+end;
+
+class function TCDWSCustomMemo.GetCaretPos(const ACustomEdit: TCustomEdit): TPoint;
+begin
+  Result := TCDWSCustomEdit.GetCaretPos(ACustomEdit);
+end;
+
+class procedure TCDWSCustomMemo.SetCaretPos(const ACustomEdit: TCustomEdit;
+  const NewPos: TPoint);
+begin
+  TCDWSCustomEdit.SetCaretPos(ACustomEdit, NewPos);
+end;
+
+class function TCDWSCustomMemo.GetSelStart(const ACustomEdit: TCustomEdit): integer;
+begin
+  Result := TCDWSCustomEdit.GetSelStart(ACustomEdit);
+end;
+
+class procedure TCDWSCustomMemo.SetSelStart(const ACustomEdit: TCustomEdit;
+  NewStart: integer);
+begin
+  TCDWSCustomEdit.SetSelStart(ACustomEdit, NewStart);
+end;
+
+class function TCDWSCustomMemo.GetSelLength(const ACustomEdit: TCustomEdit): integer;
+begin
+  Result := TCDWSCustomEdit.GetSelLength(ACustomEdit);
+end;
+
+class procedure TCDWSCustomMemo.SetSelLength(const ACustomEdit: TCustomEdit;
+  NewLength: integer);
+begin
+  TCDWSCustomEdit.SetSelLength(ACustomEdit, NewLength);
 end;
 
 class procedure TCDWSCustomMemo.ShowHide(const AWinControl: TWinControl);
@@ -1485,17 +1562,29 @@ end;
 class procedure TCDWSCustomEdit.Paste(const ACustomEdit: TCustomEdit);
 var
   S: string;
-  NewStart: Integer;
 begin
   if ACustomEdit.ReadOnly then Exit;
   S := Clipboard.AsText;
-  if S <> '' then
-  begin
-    NewStart := ACustomEdit.SelStart + UTF8Length(S);
-    ACustomEdit.SelText := S;     { replaces selection (or inserts at caret if none) }
-    ACustomEdit.SelStart := NewStart;
-    ACustomEdit.SelLength := 0;
-  end;
+  if S = '' then Exit;
+  { SelText is the only entry point that knows about selection replacement.
+    The control's SetSelText (see below) puts the caret after the inserted
+    text, so the old manual "SelStart := OldPos + Length(S)" is gone: it
+    counted a CRLF pair as two characters while Lines stores one, which
+    shifted the caret by one column per pasted line break. }
+  ACustomEdit.SelText := S;
+end;
+
+class procedure TCDWSCustomEdit.SetSelText(const ACustomEdit: TCustomEdit;
+  const NewSelText: string);
+var
+  lCDControl: TCDIntfEdit;
+begin
+  if not WSCheckHandleAllocated(ACustomEdit, 'SetSelText') then Exit;
+  lCDControl := TCDIntfEdit(TCDWinControl(ACustomEdit.Handle).CDControl);
+  if (lCDControl <> nil) and lCDControl.MultiLine then
+    lCDControl.DoSetSelText(NewSelText)
+  else
+    inherited SetSelText(ACustomEdit, NewSelText);
 end;
 
 

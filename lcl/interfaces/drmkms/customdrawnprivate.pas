@@ -243,6 +243,9 @@ var
   lIntfTarget: TWinControl = nil;
   lEventPos: TPoint;
   lMsg: TLMessage;
+  lLMMouse: TLMMouse;
+  lNow: LongWord;
+  lIsDblClick: Boolean;
 begin
   if AWindowHandle.InputDisabled then Exit;
 {  // if mouse-click, focus-change, mouse-click, cursor hasn't moved:
@@ -278,6 +281,34 @@ begin
     lTarget := lTarget.Parent;
 
     LCLSendMouseDownMsg(lTarget, lEventPos.x, lEventPos.y, Button, ShiftState);
+  end;
+
+  { Synthesize LM_LBUTTONDBLCLK. This backend only produces LM_LBUTTONDOWN,
+    and LCL never synthesises double clicks itself -- OnDblClick (used by
+    TListBox in the file dialogs, and by many other controls) is driven
+    solely by LM_LBUTTONDBLCLK. Detect a second left press on the same
+    control within the system interval and at nearly the same spot. }
+  lIsDblClick := False;
+  if Button = mbLeft then
+  begin
+    lNow := GetTickCount;
+    lIsDblClick := (AWindowHandle.LastClickControl = lTarget) and
+      (lNow >= AWindowHandle.LastClickTime) and
+      (lNow - AWindowHandle.LastClickTime <= LongWord(GetDoubleClickTime)) and
+      (Abs(x - AWindowHandle.LastClickX) <= 4) and
+      (Abs(y - AWindowHandle.LastClickY) <= 4);
+    AWindowHandle.LastClickControl := lTarget;
+    AWindowHandle.LastClickTime := lNow;
+    AWindowHandle.LastClickX := x;
+    AWindowHandle.LastClickY := y;
+  end;
+  if lIsDblClick then
+  begin
+    FillChar(lLMMouse, SizeOf(lLMMouse), 0);
+    lLMMouse.Msg := LM_LBUTTONDBLCLK;
+    lLMMouse.XPos := SmallInt(lEventPos.x);
+    lLMMouse.YPos := SmallInt(lEventPos.y);
+    DeliverMessage(lTarget, lLMMouse);
   end;
 
   { Cancel any in-flight tooltip hint -- LM_BUTTONDOWN goes through

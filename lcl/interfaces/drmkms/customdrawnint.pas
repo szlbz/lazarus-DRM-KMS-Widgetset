@@ -129,6 +129,12 @@ type
     FDragMode:        Integer;          { 0 none, 1 move, 2 resize }
     FDragOffsetX:     LongInt;
     FDragOffsetY:     LongInt;
+    { Window that received the current button press. A release must go back
+      to the same window; if that window closed on the press (e.g. clicking
+      the title-bar X), the release must be swallowed instead of being
+      re-routed by hit-testing to a control in the window now underneath --
+      otherwise closing a dialog also clicks the button behind it. }
+    FPressedWI:       TDRMWindowInfo;
     FNeedRepaint:     Boolean;
     { Reused container for submenus opened from the self-drawn menu bar.
       Kept alive across clicks: the popup form holds a reference while it

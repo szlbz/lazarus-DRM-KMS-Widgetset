@@ -1032,17 +1032,39 @@ var
   lTextTopSpacing, lCaptionHeight, lLineHeight, lLineTop: Integer;
   lControlText, lTmpText: string;
   lTextBottomSpacing, lCaretPixelPos, lPreeditOffset: Integer;
+  i: Integer;
 begin
   if not AStateEx.CaretIsVisible then Exit;
 
   if AStateEx.Lines.Count = 0 then lControlText := ''
-  else lControlText := AStateEx.Lines.Strings[AStateEx.CaretPos.Y];
+  else
+  begin
+    // CaretPos.Y can briefly sit one past the last line (the LCL's own
+    // SetCaretPos path has no clamp), and Lines[Count] raises.
+    i := AStateEx.CaretPos.Y;
+    if i > AStateEx.Lines.Count - 1 then i := AStateEx.Lines.Count - 1;
+    if i < 0 then i := 0;
+    lControlText := AStateEx.Lines.Strings[i];
+  end;
   lCaptionHeight := GetMeasuresEx(ADest, TCDCONTROL_CAPTION_HEIGHT, AState, AStateEx);
   lTextBottomSpacing := GetMeasures(TCDEDIT_BOTTOM_TEXT_SPACING);
   lTextTopSpacing := GetMeasures(TCDEDIT_TOP_TEXT_SPACING);
   lLineHeight := ADest.TextHeight(cddTestStr)+2;
   lLineHeight := Min(ASize.cy-lTextBottomSpacing, lLineHeight);
-  lLineTop := lTextTopSpacing + AStateEx.CaretPos.Y * lLineHeight;
+  { The caret must be placed relative to the *visible* origin. Using
+    CaretPos.Y directly drew it CaretPos.Y lines down even when the memo was
+    scrolled, i.e. outside the control and onto whatever was underneath. }
+  lLineTop := lTextTopSpacing
+    + (AStateEx.CaretPos.Y - AStateEx.VisibleTextStart.Y) * lLineHeight;
+  if lLineTop < lTextTopSpacing then Exit;                       // scrolled above
+  if AStateEx.CaretPos.X < AStateEx.VisibleTextStart.X - 1 then Exit; // left of view
+  if AStateEx.Multiline then
+  begin
+    if lLineTop + lCaptionHeight > lTextTopSpacing + AStateEx.TextAreaH then
+      Exit;                                                      // scrolled below
+  end
+  else if lLineTop + lCaptionHeight > ASize.cy - lTextBottomSpacing then
+    Exit;
 
   lTmpText := UTF8Copy(lControlText, AStateEx.VisibleTextStart.X, AStateEx.CaretPos.X-AStateEx.VisibleTextStart.X+1);
   lTmpText :=  VisibleText(lTmpText, AStateEx.PasswordChar);
@@ -1079,6 +1101,16 @@ var
   lMaxStart, lThumbTop, lThumbH, lTrackTop, lTrackH, lSbW: Integer;
   lSBState: TCDPositionedCStateEx;
   lSBBmp: TBitmap;
+  { Client rectangle split. The text area is what is left after the frame and
+    the visible bars; the bars themselves live inside the same client
+    rectangle. Everything below derives from these two variables so text can
+    never bleed onto a bar or onto the frame, and a bar never covers another
+    bar (the corner where they meet belongs to neither). }
+  lNeedH, lNeedV: Boolean;
+  lTextAreaW, lTextAreaH, lTextAreaBottom: Integer;
+  lMaxLineW, lLongestChars, lLineW: Integer;
+  lLongestLine: string;
+  lSbH, lTrackW: Integer;
 begin
   // Background
   DrawEditBackground(ADest, Point(0, 0), ASize, AState, AStateEx);
@@ -1101,11 +1133,95 @@ begin
   lLineHeight := ADest.TextHeight(cddTestStr)+2;
   lLineHeight := Min(ASize.cy-lTextBottomSpacing, lLineHeight);
 
-  // Fill this to be used in other parts
+  lSbW := GetMeasures(TCDSCROLLBAR_BUTTON_WIDTH);
+  if lSbW < 1 then lSbW := 17;
+  lSbH := lSbW;
+
+  { Vertical bar: kept on for every multiline edit, matching the previous
+    behaviour (and the LCL's ssVertical default look). }
+  lNeedV := AStateEx.Multiline and (AStateEx.Lines.Count > 0);
+
+  // Text area width, vertical bar carved out first.
+  lTextAreaW := ASize.cx - lTextLeftSpacing
+                - GetMeasures(TCDEDIT_RIGHT_TEXT_SPACING) - 1;
+  if lNeedV then Dec(lTextAreaW, lSbW);
+  if lTextAreaW < 1 then lTextAreaW := 1;
+
+  { Widest line and its character count. Both are needed: the pixel width
+    decides whether a horizontal bar is required, the char count maps the
+    bar position onto VisibleTextStart.X, which is a character index. Also
+    computed for single line edits: they scroll the same field horizontally
+    and need the same clamp, they just never get a bar. }
+  lMaxLineW := 0;
+  lLongestChars := 0;
+  lLongestLine := '';
+  for i := 0 to AStateEx.Lines.Count - 1 do
+  begin
+    lControlText := VisibleText(AStateEx.Lines.Strings[i], AStateEx.PasswordChar);
+    lLineW := ADest.TextWidth(lControlText);
+    if lLineW > lMaxLineW then
+    begin
+      lMaxLineW := lLineW;
+      lLongestChars := UTF8Length(lControlText);
+      lLongestLine := lControlText;
+    end;
+  end;
+
+  { Horizontal bar only when the LCL asked for one (ScrollBars) and the text
+    really is wider than the area it would be shown in. }
+  lNeedH := AStateEx.Multiline and AStateEx.WantHorzBar
+            and (lMaxLineW > lTextAreaW);
+
+  // Text area height, horizontal bar carved out of the bottom.
+  lTextAreaH := ASize.cy - lTextTopSpacing - lTextBottomSpacing - 1;
+  if lNeedH then Dec(lTextAreaH, lSbH);
+  if lTextAreaH < lLineHeight then lTextAreaH := lLineHeight;
+
   AStateEx.LineHeight := lLineHeight;
-  AStateEx.FullyVisibleLinesCount := ASize.cy - lTextTopSpacing - lTextBottomSpacing;
-  AStateEx.FullyVisibleLinesCount := AStateEx.FullyVisibleLinesCount div lLineHeight;
+  AStateEx.FullyVisibleLinesCount := lTextAreaH div lLineHeight;
   AStateEx.FullyVisibleLinesCount := Min(AStateEx.FullyVisibleLinesCount, AStateEx.Lines.Count);
+  if AStateEx.FullyVisibleLinesCount < 0 then AStateEx.FullyVisibleLinesCount := 0;
+
+  // Publish the geometry for the control (hit test, caret scroll, dragging).
+  AStateEx.VertBarVisible := lNeedV and (AStateEx.FullyVisibleLinesCount > 0);
+  AStateEx.HorzBarVisible := lNeedH;
+  AStateEx.TextAreaW := lTextAreaW;
+  AStateEx.TextAreaH := lTextAreaH;
+  AStateEx.LongestCharsCount := lLongestChars;
+  AStateEx.VisibleCharsCount := 1;
+  { Count how many of the longest line's characters actually fit. Measured
+    one glyph at a time instead of via Canvas.TextFitInfo: that helper asks
+    the widgetset for GetTextExtentExPoint, whose CustomDrawn implementation
+    only forwards to a base that is not implemented for this canvas, so it
+    returned a near-zero count (which made the horizontal thumb collapse to
+    its 16px minimum). }
+  if lLongestLine <> '' then
+  begin
+    i := 0;
+    lLineW := 0;
+    while i < lLongestChars do
+    begin
+      lLineW := lLineW + ADest.TextWidth(UTF8Copy(lLongestLine, i + 1, 1));
+      if lLineW > lTextAreaW then Break;
+      Inc(i);
+    end;
+    AStateEx.VisibleCharsCount := i;
+  end;
+  if AStateEx.VisibleCharsCount < 1 then AStateEx.VisibleCharsCount := 1;
+  AStateEx.MaxVisibleTextStartX := lLongestChars - AStateEx.VisibleCharsCount + 1;
+  if AStateEx.MaxVisibleTextStartX < 1 then AStateEx.MaxVisibleTextStartX := 1;
+
+  { Clamp the horizontal offset here as well: the line under the caret can
+    shrink (deleting text) while the view is scrolled to the right, and a
+    stale offset would leave the whole memo blank. }
+  if AStateEx.VisibleTextStart.X > AStateEx.MaxVisibleTextStartX then
+    AStateEx.VisibleTextStart.X := AStateEx.MaxVisibleTextStartX;
+  if AStateEx.VisibleTextStart.X < 1 then
+    AStateEx.VisibleTextStart.X := 1;
+
+  // Bottom edge that text may use -- the bars and the frame are off limits.
+  lTextAreaBottom := ASize.cy - lTextBottomSpacing;
+  if lNeedH then Dec(lTextAreaBottom, lSbH);
 
   // Calculate how many lines to draw
   if AStateEx.Multiline then
@@ -1113,6 +1229,18 @@ begin
   else
     lVisibleLinesCount := 1;
   lVisibleLinesCount := Min(lVisibleLinesCount, AStateEx.Lines.Count);
+  { ...but never past the last line. The full-visible count is a window
+    height, the +1 above is the partially visible line under it; once the
+    view is scrolled to its end, VisibleTextStart.Y sits so low that the
+    window covers fewer lines than its height allows. Without this clamp
+    the loop below reads Lines.Strings[Lines.Count], which raises
+    EStringListError -- and because the raise aborts DrawEdit halfway, the
+    memo loses its scrollbar *and* its frame exactly when the user drags
+    the thumb to the bottom. Clamping to "lines remaining below the start"
+    instead just draws what exists. }
+  i := AStateEx.Lines.Count - AStateEx.VisibleTextStart.Y;
+  if i < 0 then i := 0;
+  if lVisibleLinesCount > i then lVisibleLinesCount := i;
 
   // Now draw each line
   for i := 0 to lVisibleLinesCount - 1 do
@@ -1131,6 +1259,11 @@ begin
                       + UTF8Copy(lControlText, AStateEx.CaretPos.X + 1, MaxInt);
     lControlTextLen := UTF8Length(lControlText);
     lLineTop := lTextTopSpacing + i * lLineHeight;
+    { Stop at the text area's bottom edge. The +1 line above is usually only
+      partially visible; letting it paint its full height is exactly what
+      made the last line clip the bottom frame, because the frame is drawn
+      last and a 1px border cannot cover a 12px tall glyph run. }
+    if lLineTop + lLineHeight > lTextAreaBottom then Break;
 
     // The text
     ADest.Pen.Style := psClear;
@@ -1210,27 +1343,25 @@ begin
   // And the caret
   DrawCaret(ADest, Point(0, 0), ASize, AState, AStateEx);
 
-  { Standard vertical scrollbar for multiline edits (TMemo).  Earlier this
-    drew a bare 12 px grey strip with no arrows -- unlike TListBox, whose
-    scroll bar goes through DrawScrollBar and shows the Win2000 up/down
-    buttons.  Reuse the same drawer with a temporary positioned state so a
-    memo's right edge looks exactly like every other scrollable control.
+  { Standard scrollbars for multiline edits (TMemo). Reuse the DrawScrollBar
+    drawer with a temporary positioned state so a memo's edges look exactly
+    like every other scrollable control (arrows + sunken thumb).
 
-    DrawScrollBar returns a vertical bar sized ASize.cy x ASize.cx; render
-    it into an offscreen canvas of that size, then copy it into the right
-    strip of the edit.  FloatPos / FloatPageSize come from the line counts
-    the edit state already maintains. }
-  if AStateEx.Multiline and (AStateEx.FullyVisibleLinesCount > 0)
-     and (AStateEx.Lines.Count > 0) then
+    DrawScrollBar renders a bar sized ASize, so each bar is drawn into an
+    offscreen bitmap of its own size and blitted into its strip. The vertical
+    bar stops where the horizontal one starts, so neither covers the other's
+    arrow buttons. FloatPos / FloatPageSize come from the counts the edit
+    state maintains. }
+  lThumbTop := ASize.cy;   // height of the vertical bar
+  if lNeedH then Dec(lThumbTop, lSbH);
+
+  if AStateEx.VertBarVisible then
   begin
-    lSbW := GetMeasures(TCDSCROLLBAR_BUTTON_WIDTH);
     if lSbW > ASize.cx div 2 then lSbW := ASize.cx div 2;
     lMaxStart := AStateEx.Lines.Count - AStateEx.FullyVisibleLinesCount;
     if lMaxStart < 1 then lMaxStart := 1;
     lSBState := TCDPositionedCStateEx.Create;
     try
-      { DrawScrollBar only reads FloatPos / FloatPageSize and the palette;
-        the edit state's Font is a borrowed reference we must not copy. }
       lSBState.FloatPageSize := AStateEx.FullyVisibleLinesCount /
                                 AStateEx.Lines.Count;
       if lSBState.FloatPageSize > 1 then lSBState.FloatPageSize := 1;
@@ -1239,15 +1370,44 @@ begin
       if lSBState.FloatPos > 1 then lSBState.FloatPos := 1;
       lSBBmp := TBitmap.Create;
       try
-        lSBBmp.SetSize(lSbW, ASize.cy);
-        DrawScrollBar(lSBBmp.Canvas, Size(lSbW, ASize.cy),
-                      [], lSBState);
+        lSBBmp.SetSize(lSbW, lThumbTop);
+        DrawScrollBar(lSBBmp.Canvas, Size(lSbW, lThumbTop), [], lSBState);
         ADest.Draw(ASize.cx - lSbW, 0, lSBBmp);
       finally
         lSBBmp.Free;
       end;
     finally
       lSBState.Free;
+    end;
+  end;
+
+  if lNeedH then
+  begin
+    // Stops left of the vertical bar's strip.
+    lTrackW := ASize.cx;
+    if AStateEx.VertBarVisible then Dec(lTrackW, lSbW);
+    if lTrackW > 4 then
+    begin
+      lSBState := TCDPositionedCStateEx.Create;
+      try
+        lSBState.FloatPageSize := AStateEx.VisibleCharsCount / Max(1, lLongestChars);
+        if lSBState.FloatPageSize > 1 then lSBState.FloatPageSize := 1;
+        lSBState.FloatPos := (AStateEx.VisibleTextStart.X - 1) /
+                             Max(1, AStateEx.MaxVisibleTextStartX - 1);
+        if lSBState.FloatPos < 0 then lSBState.FloatPos := 0;
+        if lSBState.FloatPos > 1 then lSBState.FloatPos := 1;
+        lSBBmp := TBitmap.Create;
+        try
+          lSBBmp.SetSize(lTrackW, lSbH);
+          DrawScrollBar(lSBBmp.Canvas, Size(lTrackW, lSbH),
+                        [csfHorizontal], lSBState);
+          ADest.Draw(0, ASize.cy - lSbH, lSBBmp);
+        finally
+          lSBBmp.Free;
+        end;
+      finally
+        lSBState.Free;
+      end;
     end;
   end;
 

@@ -649,6 +649,11 @@ begin
 
   if Value <> 0 then
   begin
+    { Remember which window owns this press. A matching release must be
+      delivered to this same window; if the press closed it, the release
+      must be swallowed rather than re-hit-tested onto the window that is
+      now underneath (see the Value=0 branch below). }
+    FPressedWI := WI;
     { Never raise an ordinary window above a pop-up or a modal dialog.  A
       modal form disables its owner, so raising the owner over the dialog
       leaves a greyed-out window that swallows every click while the dialog
@@ -740,6 +745,24 @@ begin
   end
   else
   begin
+    { A release must belong to the same window that took the press. When a
+      press closed its window (title-bar X), hit-testing now finds the
+      window underneath; delivering MouseUp there makes
+      CallbackMouseUp's fallback pick a control by coordinates and fire an
+      unrelated Click (e.g. the Quit button behind a closed dialog). Swallow
+      such orphaned releases. Drag releases are exempt: the dragged window
+      is still FPressedWI even if the pointer moved off it. }
+    if (FPressedWI <> nil) and (WI <> FPressedWI) then
+    begin
+      FPressedWI := nil;
+      if (FDragWI <> nil) and (FDragMode <> 0) then
+      begin
+        FDragWI := nil;
+        FDragMode := 0;
+      end;
+      Exit;
+    end;
+    FPressedWI := nil;
     if (FDragWI <> nil) and (FDragMode <> 0) then
     begin
       FDragWI := nil;
@@ -1687,14 +1710,39 @@ end;
 
 procedure TCDWidgetSet.DRSendUTF8(WI: TDRMWindowInfo; const S: string);
 var
-  Target: TWinControl;
-  Key: TUTF8Char;
+  Target, LCLTarget: TWinControl;
+  Key: string;
+  Ch: TUTF8Char;
+  I, N: Integer;
 begin
   if (WI = nil) or (WI.LCLForm = nil) or (S = '') then Exit;
-  Target := WI.LCLForm.ActiveControl;
+  { Deliver through the same target the physical-key path uses. GetFocusedControl
+    returns the injected TCDIntfEdit (which really inserts text); LCLForm.ActiveControl
+    is the LCL TEdit wrapper, whose IntfUTF8KeyPress only fires OnUTF8KeyPress and
+    does not modify the injected control's text. Sending a whole multi-character
+    word to the wrapper lost everything after the first two characters. }
+  Target := WI.GetFocusedControl;
   if Target = nil then Target := WI.LCLForm;
+  LCLTarget := nil;
+  if IsIntfControl(Target) then LCLTarget := Target.Parent;
+  { IntfUTF8KeyPress takes a var TUTF8Char, which LCL declares as String[7].
+    A whole committed word (e.g. 中国人 = 9 bytes) is truncated to 7 bytes on
+    that assignment, so only the first two characters survived. Deliver one
+    UTF-8 code point at a time; each is at most 4 bytes and fits intact. }
   Key := S;
-  Target.IntfUTF8KeyPress(Key, 1, False);
+  I := 1;
+  while I <= Length(Key) do
+  begin
+    if Byte(Key[I]) < $80 then N := 1
+    else if Byte(Key[I]) < $E0 then N := 2
+    else if Byte(Key[I]) < $F0 then N := 3
+    else N := 4;
+    Ch := Copy(Key, I, N);
+    Target.IntfUTF8KeyPress(Ch, 1, False);
+    if LCLTarget <> nil then
+      LCLTarget.IntfUTF8KeyPress(Ch, 1, False);
+    Inc(I, N);
+  end;
 end;
 
 { Is AControl a text input the IME can hang a candidate strip under?

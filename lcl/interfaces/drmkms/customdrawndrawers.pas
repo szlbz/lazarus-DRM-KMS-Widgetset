@@ -165,6 +165,17 @@ type
     MultiLine: Boolean;
     Lines: TStrings; // Just a reference, never Free
     FullyVisibleLinesCount, LineHeight: Integer; // Filled on drawing to be used in customdrawncontrols.pas
+    // ---- Horizontal scrolling -------------------------------------------------
+    // The drawer owns all geometry, so it publishes the results here and the
+    // control (customdrawncontrols.pas) consumes them for hit-testing, caret
+    // scrolling and the scrollbar drag math. Keeping one source of truth is
+    // what stops the text area and the bars from overlapping each other.
+    WantHorzBar: Boolean;   // the LCL asked for a horizontal bar (ScrollBars)
+    HorzBarVisible, VertBarVisible: Boolean; // set by the drawer on every paint
+    VisibleCharsCount: Integer;   // chars of the longest line that fit the text area
+    LongestCharsCount: Integer;   // chars of the longest line (horizontal range)
+    MaxVisibleTextStartX: Integer;// rightmost legal VisibleTextStart.X (1-based)
+    TextAreaW, TextAreaH: Integer;// inner text area, bars excluded
     PasswordChar: Char;
     // customizable extra margins, zero is the base value
     LeftTextMargin, RightTextMargin: Integer;

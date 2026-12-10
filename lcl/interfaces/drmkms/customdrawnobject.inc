@@ -197,7 +197,7 @@ begin
       TCustomForm.ShowModal call Screen.DisableForms(Self) before the
       modal pump, so the parent's controls become inert until the
       dialog closes. }
-    lcModalWindow: Result := LCL_CAPABILITY_NO
+    lcModalWindow: Result := LCL_CAPABILITY_NO;
   else
     Result := inherited GetLCLCapability(ACapability);
   end;
