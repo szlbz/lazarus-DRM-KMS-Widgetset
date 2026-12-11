@@ -95,5 +95,5 @@ echo liaobo | sudo -S systemctl start gdm3
 <img width="1080" height="810" alt="ED478A97E4A461BA9F696DB60995BCB1" src="https://github.com/user-attachments/assets/c8f6d509-8155-4210-92fc-f02c00d83269" />
 <img width="1080" height="810" alt="290CCAB4FE381545F052894794CD38ED" src="https://github.com/user-attachments/assets/a96c5bcb-c2d8-401f-a036-ceec4283924e" />
 <img width="1789" height="1372" alt="6578D789BAEB8F1A7E6F8BBB47E5A363 拷贝" src="https://github.com/user-attachments/assets/ed33cb21-b70f-4cb7-aa5c-2ca09f030234" />
-<img width="1280" height="800" alt="image" src="https://github.com/user-attachments/assets/f32301d3-2103-4975-b686-846c80995020" />
 <img width="1080" height="675" alt="81308f267e74b3366efa2c3d9d7b5066" src="https://github.com/user-attachments/assets/a68ea20b-f0cc-4df2-ae37-b7e3e128edbd" />
+<img width="1280" height="800" alt="image" src="https://github.com/user-attachments/assets/f32301d3-2103-4975-b686-846c80995020" />
