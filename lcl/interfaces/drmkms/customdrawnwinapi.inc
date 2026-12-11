@@ -300,7 +300,7 @@ begin
   {$endif}
 
   // brush color
-  lBrush.FPColor := TColorToFPColor(LogBrush.lbColor);
+  lBrush.FPColor := TColorToFPColor(ColorToRGB(LogBrush.lbColor)); { resolve system colours }
 
   // brush style
   case LogBrush.lbStyle of
@@ -587,7 +587,7 @@ begin
       [LogPen.lopnStyle, LogPen.lopnColor, Result]));
   {$endif}
 
-  lPen.FPColor := TColorToFPColor(LogPen.lopnColor);
+  lPen.FPColor := TColorToFPColor(ColorToRGB(LogPen.lopnColor)); { resolve system colours }
 
   case LogPen.lopnStyle and PS_STYLE_MASK of
     PS_SOLID:     lPen.Style := psSolid;

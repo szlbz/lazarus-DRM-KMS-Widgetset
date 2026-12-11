@@ -1197,6 +1197,32 @@ type
 
 implementation
 
+{ CD_OHOS_FLAT: return the border colour of the active drawer's palette.
+  The flat drawer sets WindowFrame to the neutral flat border; the classic
+  drawer keeps the system window-frame colour. Using the palette keeps these
+  hand-painted widgetset controls in sync with the selected drawer style. }
+function FlatBorderColor: TColor;
+var
+  D: TCDDrawer;
+begin
+  D := GetDefaultDrawer();
+  if (D <> nil) and (D.Palette.WindowFrame <> 0) then
+    Result := D.Palette.WindowFrame
+  else
+    Result := clBtnShadow;
+end;
+
+function FlatHighlightColor: TColor;
+var
+  D: TCDDrawer;
+begin
+  D := GetDefaultDrawer();
+  if (D <> nil) and (D.Palette.color3DLight <> 0) then
+    Result := D.Palette.color3DLight
+  else
+    Result := clBtnHighlight;
+end;
+
 const
   sTABSHEET_DEFAULT_NAME = 'CTabSheet';
 
@@ -4950,7 +4976,7 @@ begin
   C.FillRect(ClientRect);
 
   { frame }
-  C.Pen.Color := clBtnShadow;
+  C.Pen.Color := FlatBorderColor;
   C.Brush.Style := bsClear;
   C.Rectangle(0, 0, ClientWidth, ClientHeight);
   C.Brush.Style := bsSolid;
@@ -5686,11 +5712,11 @@ begin
   { sunken frame }
   ACanvas.Pen.Style := psSolid;
   ACanvas.Pen.Width := 1;
-  ACanvas.Pen.Color := clBtnShadow;
+  ACanvas.Pen.Color := FlatBorderColor;
   ACanvas.MoveTo(0, 0);
   ACanvas.LineTo(ClientWidth - 1, 0);
   ACanvas.LineTo(ClientWidth - 1, ClientHeight - 1);
-  ACanvas.Pen.Color := clBtnHighlight;
+  ACanvas.Pen.Color := FlatHighlightColor;
   ACanvas.LineTo(0, ClientHeight - 1);
   ACanvas.LineTo(0, 0);
 
@@ -5743,11 +5769,11 @@ begin
     { raised 3D header cell }
     ACanvas.Brush.Color := clBtnFace;
     ACanvas.FillRect(CR);
-    ACanvas.Pen.Color := clBtnHighlight;
+    ACanvas.Pen.Color := FlatHighlightColor;
     ACanvas.MoveTo(CR.Left, CR.Bottom - 1);
     ACanvas.LineTo(CR.Left, CR.Top);
     ACanvas.LineTo(CR.Right - 1, CR.Top);
-    ACanvas.Pen.Color := clBtnShadow;
+    ACanvas.Pen.Color := FlatBorderColor;
     ACanvas.LineTo(CR.Right - 1, CR.Bottom - 1);
     ACanvas.LineTo(CR.Left, CR.Bottom - 1);
 
@@ -5776,7 +5802,7 @@ begin
     end;
   end;
 
-  ACanvas.Pen.Color := clBtnShadow;
+  ACanvas.Pen.Color := FlatBorderColor;
   ACanvas.MoveTo(2, AR.Bottom);
   ACanvas.LineTo(AR.Right, AR.Bottom);
 end;
@@ -5845,7 +5871,7 @@ begin
       Box := Rect(X + 4, (ARect.Top + ARect.Bottom) div 2 - 7,
         X + 18, (ARect.Top + ARect.Bottom) div 2 + 7);
       ACanvas.Brush.Color := clWindow;
-      ACanvas.Pen.Color := clBtnShadow;
+      ACanvas.Pen.Color := FlatBorderColor;
       ACanvas.Rectangle(Box);
       if Checked then
       begin
