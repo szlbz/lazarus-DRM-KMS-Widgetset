@@ -849,11 +849,15 @@ begin
           UTF8Length(lWinControl.Caption) * lGroupPoints + 12,
           lGroupCaptionMiddle * 2));
         ACanvas.Brush.Style := bsClear;
+        { Resolve the symbolic colour through the widgetset so group captions
+          follow the active palette. TColorToFPColor(clBtnText) bakes in the
+          light-theme black and survives palette switches, leaving the title
+          unreadable on a dark group box. }
         WLDualTextOut(ACanvas, 6 + lBaseWindowOrg.X,
           lGroupCaptionMiddle + (lGroupAscent - lGroupDescent) div 2
             + lBaseWindowOrg.Y - ACDForm.ScrollY,
           lWinControl.Caption, lFontPath, lGroupPoints,
-          TColorToFPColor(clBtnText));
+          TColorToFPColor(ColorToRGB(clBtnText)));
       finally
         ACanvas.Clipping := lWasClipping;
       end;
