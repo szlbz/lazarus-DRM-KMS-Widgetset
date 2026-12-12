@@ -8,11 +8,39 @@
 var
   DRAdjustingWindow: Boolean = False;
 
-{ Keep a window usable on the panel: the caption strip must stay on screen
-  (it carries the only close/minimise/maximise controls there are), a form
-  designed larger than the screen is shrunk to fit, and the window is never
-  pushed past the right or bottom edge.  Re-entrant because resizing the
-  form routes back through SetBounds. }
+const
+  { A window may hang off any edge, just like on a normal desktop.  Keep a
+    narrow strip on screen so the caption can always be grabbed and the
+    window dragged back; it must never disappear completely. }
+  DR_MIN_VISIBLE_X = 80;
+  DR_MIN_VISIBLE_Y = 12;
+
+{ Hand keyboard focus back to the topmost remaining visible form when the
+  focused one is hidden or destroyed.  The caption colour is derived from
+  FKeyboardFocus, so leaving it on a hidden form greys out the form the user
+  returns to.  Pop-up menu forms are skipped: closing a drop-down must not
+  steal focus from its owner. }
+procedure DRRefocusVisibleForm(AHidden: TDRMWindowInfo);
+var
+  I: Integer;
+  W: TDRMWindowInfo;
+begin
+  if CDWidgetset.FKeyboardFocus <> AHidden then Exit;
+  CDWidgetset.FKeyboardFocus := nil;
+  if CDWidgetset.FWindowList = nil then Exit;
+  for I := CDWidgetset.FWindowList.Count - 1 downto 0 do
+  begin
+    W := TDRMWindowInfo(CDWidgetset.FWindowList[I]);
+    if (W = nil) or (W = AHidden) or (not W.Visible) or (W.LCLForm = nil) then Continue;
+    if W.LCLForm.ClassNameIs('TCDPopUpMenuForm') then Continue;
+    CDWidgetset.FKeyboardFocus := W;
+    Break;
+  end;
+end;
+
+{ Keep a window usable on the panel.  Oversized forms are shrunk to fit,
+  and at least a strip of the window stays reachable at every edge.
+  Re-entrant because resizing the form routes back through SetBounds. }
 procedure DRAdjustWindow(WI: TDRMWindowInfo);
 var
   SW, SH, W, H: LongInt;
@@ -40,11 +68,17 @@ begin
     end;
   end;
 
-  if WI.Left + WI.LCLForm.Width > SW then WI.Left := SW - WI.LCLForm.Width;
-  if WI.Left < 0 then WI.Left := 0;
-  if WI.Top + WI.MenuHeight + WI.LCLForm.Height > SH then
-    WI.Top := SH - WI.LCLForm.Height - WI.MenuHeight;
-  if WI.Top < WI.DecorHeight then WI.Top := WI.DecorHeight;
+  { Off-screen parts are clipped at draw time, so they never wrap to the
+    opposite edge.  Only the reachable-strip limits apply here: a window
+    may be moved mostly out of the panel, but never entirely out of it. }
+  if WI.Left + WI.LCLForm.Width <= DR_MIN_VISIBLE_X then
+    WI.Left := DR_MIN_VISIBLE_X - WI.LCLForm.Width;
+  if WI.Left >= SW - DR_MIN_VISIBLE_X then
+    WI.Left := SW - DR_MIN_VISIBLE_X;
+  if WI.Top <= DR_MIN_VISIBLE_Y then
+    WI.Top := DR_MIN_VISIBLE_Y;
+  if WI.Top - WI.DecorHeight >= SH - DR_MIN_VISIBLE_Y then
+    WI.Top := SH - DR_MIN_VISIBLE_Y + WI.DecorHeight;
 end;
 
 class procedure TCDWSCustomForm.DRPaintForm(WI: TDRMWindowInfo);
@@ -135,7 +169,9 @@ var
 begin
   if AWinControl.Handle = 0 then Exit;
   WI := TDRMWindowInfo(AWinControl.Handle);
-  if CDWidgetset.FKeyboardFocus = WI then CDWidgetset.FKeyboardFocus := nil;
+  { Hand focus back before removing WI from the list, so the search can
+    skip it and pick the next visible form as the active caption. }
+  DRRefocusVisibleForm(WI);
   if CDWidgetset.FPointerFocus = WI then CDWidgetset.FPointerFocus := nil;
   if CDWidgetset.FDragWI = WI then CDWidgetset.FDragWI := nil;
   CDWidgetset.FocusedControl := nil;
@@ -221,6 +257,15 @@ begin
   if AWinControl.Handle = 0 then Exit;
   WI := TDRMWindowInfo(AWinControl.Handle);
   WI.Visible := AWinControl.Visible;
+  { Hide/Close is not a minimise: drop the taskbar flag so the window
+    disappears completely instead of lingering as a taskbar button. }
+  if not WI.Visible then
+  begin
+    WI.Minimized := False;
+    { Hiding the focused form would leave its caption colour inactive on
+      the form the user returns to. Move focus to the topmost visible one. }
+    DRRefocusVisibleForm(WI);
+  end;
   if WI.Visible then
   begin
     WI.Left := AWinControl.Left;

@@ -179,6 +179,12 @@ type
     function  DRCurrentShiftState: TShiftState;
     procedure DRHandleInput;
     procedure DRHandleMouseButton(Code: LongWord; Value: LongInt);
+    { Wheel. REL_WHEEL / REL_HWHEEL from the evdev queue; delivered as
+      LM_MOUSEWHEEL / LM_MOUSEHWHEEL, with a fallback that scrolls the
+      nearest TScrollingWinControl (see the implementation). }
+    procedure DRHandleMouseWheel(Code: LongWord; Value: LongInt);
+    function  DRSendWheelMsg(ATarget: TControl; X, Y, Delta: Integer;
+      Horizontal: Boolean): Boolean;
     procedure DRUpdateSoftKeyboardGeometry;
     procedure DRDrawSoftKeyboard;
     function  DRSoftKeyAt(X, Y: LongInt): Integer;
@@ -187,6 +193,11 @@ type
     procedure DRSoftInjectKey(AKey: Word; ACh: Char);
     procedure DRSetSoftKeyboard(AActive: Boolean);
     procedure DRRaiseWindow(WI: TDRMWindowInfo);
+    { Restore a minimised window from the taskbar.  Goes through the LCL
+      Visible property so the widgetset flag and LCL state stay in sync;
+      setting WI.Visible alone left LCL believing the form was hidden, which
+      made subsequent Close/Hide calls no-ops. }
+    procedure DRRestoreFromTaskbar(WI: TDRMWindowInfo);
     { The window that must stay above every other one: a menu / combobox
       pop-up (bsNone) or the modal form.  Both own the input while they are
       up, so compositing them in list order put them behind their owner as
@@ -372,10 +383,46 @@ end;
 {$I customdrawnwinapi_drmkms.inc}
 {$I customdrawnlclintf_drmkms.inc}
 
+{ Force a complete framebuffer repaint, used when a runtime style/palette
+  change occurs.  LCL Invalidate alone cannot refresh the cached window
+  images, so set the global compose flag plus each window's PendingDraw to
+  make DRPaintAllPending re-render every form and re-compose the screen. }
+procedure CDDRMForceRepaint;
+var
+  i: Integer;
+  WI: TDRMWindowInfo;
+begin
+  if (CDWidgetSet = nil) or (CDWidgetSet.FWindowList = nil) then Exit;
+  CDForceDrawAllControlBackgrounds := True;
+  CDWidgetSet.FNeedRepaint := True;
+  for i := 0 to CDWidgetSet.FWindowList.Count - 1 do
+  begin
+    WI := TDRMWindowInfo(CDWidgetSet.FWindowList.Items[i]);
+    if WI = nil then Continue;
+    WI.PendingDraw := True;
+    { The framebuffer renderer rebuilds a control image only while its
+      InvalidateCount is above zero, and it walks the widgetset child tree.
+      Marking that tree is what makes a palette change reach controls nested
+      in page controls; the LCL-side Invalidate walk cannot. The walk starts
+      at GetCDWinControlList: a form handle is a TCDForm, a sibling of
+      TCDWinControl, so it must never be cast to one. }
+    if WI.LCLForm <> nil then
+      CDMarkFormTreeInvalid(WI.LCLForm);
+  end;
+  { Two more composition passes.  A runtime palette switch invalidates the
+    control images, and LCL rebuilds them while the next frame is prepared:
+    the first extra pass still composites images captured a moment earlier,
+    the second one shows the rebuilt ones.  One pass was enough most of the
+    time, which is exactly why a stray light button could survive a switch. }
+  DRExtraComposePasses := 2;
+end;
+
 initialization
   { CustomDrawnProc cannot use this unit directly (it is already used by it),
     so install the dual-font text callback from this side instead. }
   CDWLTextOutProc := @CDWLTextOut;
   CDWLCaptionMiddleProc := @CDWLCaptionMiddle;
+  { Runtime style/palette changes need a full framebuffer repaint. }
+  CDForceRepaintProc := @CDDRMForceRepaint;
 
 end.

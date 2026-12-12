@@ -91,6 +91,13 @@ type
     NativeHandle: HWND;
     //
     LastMouseDownControl: TWinControl; // Stores the control which should receive the next MouseUp
+    { Injected controls are children of real LCL controls. LCL's
+      Application.FMouseControl tracks the LCL parent, so the injected CD
+      control only gets CM_MOUSEENTER/LEAVE when the backend delivers them
+      explicitly. Track the last one here so switching targets sends a LEAVE
+      to the old control and an ENTER to the new one -- without this the
+      csfMouseOver flag accumulates and hover colours never clear. }
+    HoverCDControl: TWinControl;
     { Double-click synthesis. This backend delivers LM_LBUTTONDOWN only;
       LCL relies on LM_LBUTTONDBLCLK for OnDblClick (file dialogs, list
       boxes, ...). Keep the previous press so a second press on the same
@@ -188,6 +195,14 @@ function GetOrCreateScrollBars(AHandle: HWND): TCDScrollBars;
 // Returns the helper, or nil if none was ever created. Doesn't allocate.
 function FindScrollBars(AHandle: HWND): TCDScrollBars;
 
+{ True only while a runtime palette/style change is being propagated.
+  IsControlBackgroundVisible() normally skips a parent whose alClient child
+  covers it; that optimization leaves TPageControl / TTabSheet cached images
+  blitting the previous palette's background forever. During a switch the
+  optimization must be bypassed so those images are rebuilt too. }
+var
+  CDForceDrawAllControlBackgrounds: Boolean = False;
+
 // Routines for form managing (both native and non-native)
 
 procedure AddCDWinControlToForm(const AForm: TCustomForm; ACDWinControl: TCDWinControl);
@@ -225,6 +240,25 @@ procedure RenderWinControlAndChildren(var AImage: TLazIntfImage;
   const AParentClip: TRect);
 procedure RenderForm(var AImage: TLazIntfImage;
   var ACanvas: TLazCanvas; AForm: TCustomForm);
+{ Marks every control image in the widgetset tree as needing a rebuild.
+  The tree mirrors what RenderForm walks, so it also reaches controls nested
+  in page controls, which the LCL-side TWinControl walk misses (their parent
+  link goes through the injected TCDTabSheet). Used by runtime style and
+  palette switches: without it those controls keep blitting the old image. }
+procedure CDMarkControlTreeInvalid(ACDWinControl: TCDWinControl);
+{ Marks every control image of one form, starting from the very list the
+  renderer walks (GetCDWinControlList). A form handle is a TCDForm, which is a
+  SIBLING of TCDWinControl, so a form cannot be passed to
+  CDMarkControlTreeInvalid directly -- that cast would type-pun LCLForm into
+  WinControl and the walk would dereference a form as if it were a control. }
+procedure CDMarkFormTreeInvalid(AForm: TCustomForm);
+{ TWinControl keeps a cached brush for the erase-background pass and only
+  refreshes it when the Color value really changes (TWinControl.SetColor).
+  Re-assigning the same symbolic colour is a no-op, so the control keeps
+  erasing with the previous palette. Toggling through clNone and back
+  refreshes that brush while the control keeps its symbolic colour, which is
+  what makes a second and third palette switch work as well. }
+procedure CDRefreshControlEraseBrush(AWinControl: TWinControl);
 function FindControlWhichReceivedEvent(AForm: TCustomForm;
   AControlsList: TFPList; AX, AY: Integer): TWinControl;
 function IsHostScrollBarOf(AControl, AParent: TWinControl): Boolean;
@@ -623,7 +657,8 @@ begin
 
   // Disable the drawing itself, but keep the window org and region operations
   // or else clicking and other things are broken
-  lDrawControl := ACDWinControl.IsControlBackgroundVisible();
+  lDrawControl := ACDWinControl.IsControlBackgroundVisible() or
+                  CDForceDrawAllControlBackgrounds;
 
   // Save the Canvas state
   ACanvas.SaveState;
@@ -831,6 +866,72 @@ begin
   Result := True;
 end;
 
+procedure CDRefreshControlEraseBrush(AWinControl: TWinControl);
+var
+  lColor, lResolved: TColor;
+begin
+  if AWinControl = nil then Exit;
+  lColor := AWinControl.Color;
+  if lColor = clNone then Exit;
+
+  { GetRGBColorResolvingParent walks the parent chain and resolves clDefault
+    through GetSysColor (current palette), while TWinControl.SetColor leaves
+    the cached FBrush.Color untouched when Color is clDefault. LCL TPanel.Paint
+    then erases with that stale RGB on top of our freshly filled rectangle --
+    which is why an alClient panel kept the first palette's background after
+    every runtime switch. Re-assign the Colour to fire its normal refresh for
+    symbolic colours, then write the resolved value into the brush as well. }
+  lResolved := AWinControl.GetRGBColorResolvingParent;
+  AWinControl.Color := clNone;
+  AWinControl.Color := lColor;
+  AWinControl.Brush.Color := lResolved;
+end;
+
+procedure CDMarkControlTreeInvalid(ACDWinControl: TCDWinControl);
+var
+  i: Integer;
+  lInjected: TCDWinControl;
+  lWinControl: TWinControl;
+begin
+  if ACDWinControl = nil then Exit;
+  if ACDWinControl.InvalidateCount < 1 then ACDWinControl.InvalidateCount := 1;
+  lWinControl := ACDWinControl.WinControl;
+  CDRefreshControlEraseBrush(lWinControl);
+  { Standard LCL controls are painted through their injected CD counterpart,
+    which owns its own cached image; InvalidateRect marks both for the same
+    reason. }
+  if ACDWinControl.CDControlInjected and (ACDWinControl.CDControl <> nil) and
+     (ACDWinControl.CDControl.Handle <> 0) then
+  begin
+    lInjected := TCDWinControl(ACDWinControl.CDControl.Handle);
+    if (lInjected <> nil) and (lInjected <> ACDWinControl) then
+    begin
+      if lInjected.InvalidateCount < 1 then lInjected.InvalidateCount := 1;
+      CDRefreshControlEraseBrush(lInjected.WinControl);
+    end;
+  end;
+  if ACDWinControl.Children <> nil then
+    for i := 0 to ACDWinControl.Children.Count - 1 do
+      CDMarkControlTreeInvalid(TCDWinControl(ACDWinControl.Children.Items[i]));
+end;
+
+procedure CDMarkFormTreeInvalid(AForm: TCustomForm);
+var
+  lList: TFPList;
+  lNode: TCDWinControl;
+  i: Integer;
+begin
+  if (AForm = nil) or (not AForm.HandleAllocated) then Exit;
+  lList := GetCDWinControlList(AForm);
+  if lList = nil then Exit;
+  for i := 0 to lList.Count - 1 do
+  begin
+    lNode := TCDWinControl(lList.Items[i]);
+    if lNode = nil then Continue;
+    CDMarkControlTreeInvalid(lNode);
+  end;
+end;
+
 // Render a WinControl and all it's children
 procedure RenderWinControlAndChildren(var AImage: TLazIntfImage;
   var ACanvas: TLazCanvas; ACDWinControl: TCDWinControl; ACDForm: TCDForm;
@@ -894,7 +995,9 @@ begin
   // then we need to force drawing the background to erase old contents of the buffer
   //
   // Consider also if the user wants to manually disable the background drawing
-  lDrawControl := lWindowHandle.IsControlBackgroundVisible() or (AForm.Height < AImage.Height);
+  lDrawControl := lWindowHandle.IsControlBackgroundVisible() or
+                  (AForm.Height < AImage.Height) or
+                  CDForceDrawAllControlBackgrounds;
   if Assigned(CDWidgetset.DisableFormBackgroundDrawingProc) then
   begin
     if not CDWidgetset.DisableFormBackgroundDrawingProc(AForm) then

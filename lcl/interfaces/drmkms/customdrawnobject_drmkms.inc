@@ -93,6 +93,39 @@ begin
   if Shifted then Result := Upper[Code] else Result := Lower[Code];
 end;
 
+{ Keys that still reach the LCL while the on-screen keyboard is up.
+
+  The panel replaces the *text* keys only.  Navigation has to keep coming
+  from the hardware keyboard, otherwise every caret move needs a mouse click
+  and a dialog cannot be dismissed without finding the right soft key:
+  Tab/Shift+Tab move the focus, arrows/Home/End/PgUp/PgDn move the caret and
+  scroll, Esc cancels a composition or a modal.  The modifiers ride along so
+  that Shift+Tab and Ctrl+arrows behave like they always did; they only
+  update FShiftHeld/FCtrlHeld/FAltHeld, no text is produced by them.
+
+  Codes are the Linux evdev numbers (see DREvdevToVK for the same list). }
+function DRSoftPassthroughKey(Code: LongWord): Boolean;
+begin
+  case Code of
+    1,    { KEY_ESC }
+    15,   { KEY_TAB }
+    102,  { KEY_HOME }
+    103,  { KEY_UP }
+    104,  { KEY_PAGEUP }
+    105,  { KEY_LEFT }
+    106,  { KEY_RIGHT }
+    107,  { KEY_END }
+    108,  { KEY_DOWN }
+    109,  { KEY_PAGEDOWN }
+    29, 97,    { KEY_LEFTCTRL / KEY_RIGHTCTRL }
+    42, 54,    { KEY_LEFTSHIFT / KEY_RIGHTSHIFT }
+    56, 100:   { KEY_LEFTALT / KEY_RIGHTALT }
+      Result := True;
+  else
+    Result := False;
+  end;
+end;
+
 function TCDWidgetSet.DRCurrentShiftState: TShiftState;
 begin
   Result := [];
@@ -192,6 +225,34 @@ begin
   else if R then Result := 6;
 end;
 
+{ Reachability limits used by the interactive paths (drag, taskbar restore).
+  DRAdjustWindow lives in another unit's implementation section, so this
+  local copy keeps the two paths consistent without a cross-unit dependency.
+  A window may sit partly off any edge -- off-screen pixels are clipped at
+  draw time and never wrap to the other side -- but a strip must stay on
+  screen so it can always be dragged back. }
+const
+  DR_MIN_VISIBLE_X = 80;
+  DR_MIN_VISIBLE_Y = 12;
+
+procedure DRClampWindowToScreen(WI: TDRMWindowInfo);
+var
+  SW, SH: LongInt;
+begin
+  if (WI = nil) or (WI.LCLForm = nil) or WI.Fullscreen then Exit;
+  SW := CDWidgetset.ScreenBitmapWidth;
+  SH := CDWidgetset.ScreenBitmapHeight;
+  if (SW <= 0) or (SH <= 0) then Exit;
+  if WI.Left + WI.LCLForm.Width <= DR_MIN_VISIBLE_X then
+    WI.Left := DR_MIN_VISIBLE_X - WI.LCLForm.Width;
+  if WI.Left >= SW - DR_MIN_VISIBLE_X then
+    WI.Left := SW - DR_MIN_VISIBLE_X;
+  if WI.Top <= DR_MIN_VISIBLE_Y then
+    WI.Top := DR_MIN_VISIBLE_Y;
+  if WI.Top - WI.DecorHeight >= SH - DR_MIN_VISIBLE_Y then
+    WI.Top := SH - DR_MIN_VISIBLE_Y + WI.DecorHeight;
+end;
+
 procedure TCDWidgetSet.DRRaiseWindow(WI: TDRMWindowInfo);
 var
   I: Integer;
@@ -203,6 +264,25 @@ begin
   FWindowList.Delete(I);
   FWindowList.Add(WI);
   FKeyboardFocus := WI;
+  FNeedRepaint := True;
+end;
+
+procedure TCDWidgetSet.DRRestoreFromTaskbar(WI: TDRMWindowInfo);
+begin
+  if (WI = nil) or (WI.LCLForm = nil) then Exit;
+  WI.Minimized := False;
+  if WI.LCLForm.Visible then
+  begin
+    { Minimised only at the widgetset layer: LCL still considers the form
+      visible, so no ShowHide callback will fire. }
+    WI.Visible := True;
+    DRClampWindowToScreen(WI);
+    WI.PendingDraw := True;
+  end
+  else
+    { Hidden at the LCL layer: setting Visible goes through ShowHide, which
+      re-syncs WI.Visible and clears the minimised flag. }
+    WI.LCLForm.Visible := True;
   FNeedRepaint := True;
 end;
 
@@ -288,6 +368,13 @@ begin
     case E.Kind of
       ikRel:
         begin
+          { The wheel arrives as EV_REL too, but it is not a pointer move:
+            feeding it to the code below would only repaint the cursor. }
+          if (E.Code = REL_WHEEL) or (E.Code = REL_HWHEEL) then
+          begin
+            DRHandleMouseWheel(E.Code, E.Value);
+            Continue;
+          end;
           DRUpdatePointer;
           FPointerX := DRMPointerX;
           FPointerY := DRMPointerY;
@@ -326,6 +413,7 @@ begin
             if DRPopupsOpen then DRClosePopups;
             FDragWI.Left := FPointerX - FDragOffsetX;
             FDragWI.Top := FPointerY - FDragOffsetY + FDragWI.DecorHeight;
+            DRClampWindowToScreen(FDragWI);
             FNeedRepaint := True;
             Exit;
           end;
@@ -379,6 +467,7 @@ begin
             if DRPopupsOpen then DRClosePopups;
             FDragWI.Left := FPointerX - FDragOffsetX;
             FDragWI.Top := FPointerY - FDragOffsetY + FDragWI.DecorHeight;
+            DRClampWindowToScreen(FDragWI);
             FNeedRepaint := True;
             Continue;
           end;
@@ -418,7 +507,13 @@ begin
               DRSetSoftKeyboard(not FSoftKeyboardActive);
             Continue;
           end;
-          if FSoftKeyboardActive then Continue;
+          { Soft-keyboard mode switches the *text* keys off; navigation and
+            Esc keep working from the hardware keyboard.  Without this the
+            panel was the only input device left, so moving the caret or
+            leaving an edit needed a mouse click, and a dialog could only be
+            cancelled by hitting the matching soft key. }
+          if FSoftKeyboardActive and not DRSoftPassthroughKey(E.Code) then
+            Continue;
           VK := DREvdevToVK(E.Code);
           case E.Code of
             42, 54: FShiftHeld := E.Value <> 0;
@@ -478,6 +573,95 @@ begin
   end;
 end;
 
+function TCDWidgetSet.DRSendWheelMsg(ATarget: TControl; X, Y, Delta: Integer;
+  Horizontal: Boolean): Boolean;
+var
+  Mess: TLMMouseEvent;
+begin
+  Result := False;
+  if ATarget = nil then Exit;
+  { LCLMessageGlue only wraps the vertical message and takes SmallInt
+    coordinates; building both here keeps the horizontal axis (touchpads) on
+    the same path.  TControl handles LM_MOUSEHWHEEL in WMMouseHWheel ->
+    DoMouseWheelHorz. }
+  FillChar(Mess, SizeOf(Mess), 0);
+  if Horizontal then Mess.Msg := LM_MOUSEHWHEEL else Mess.Msg := LM_MOUSEWHEEL;
+  Mess.X := X;
+  Mess.Y := Y;
+  Mess.WheelDelta := Delta;
+  Mess.State := DRCurrentShiftState;
+  { DeliverMessage returns Message.Result, which TControl.WMMouseWheel sets to
+    1 only when the control (or its OnMouseWheel handler) took it. }
+  Result := DeliverMessage(ATarget, Mess) <> 0;
+end;
+
+procedure TCDWidgetSet.DRHandleMouseWheel(Code: LongWord; Value: LongInt);
+{ REL_WHEEL / REL_HWHEEL.  Positive evdev value = wheel away from the user,
+  which is LCL's positive WHEEL_DELTA, so the sign carries straight over
+  (unlike Wayland, whose axis is positive downwards). }
+var
+  WI: TDRMWindowInfo;
+  X, Y, LX, LY, Step: Integer;
+  Delta: SmallInt;
+  Horizontal: Boolean;
+  Target: TWinControl;
+  C: TControl;
+  Scrolled: TScrollingWinControl;
+  P: TPoint;
+begin
+  if Value = 0 then Exit;
+  if Code = REL_HWHEEL then Horizontal := True
+  else if Code = REL_WHEEL then Horizontal := False
+  else Exit;
+
+  DRUpdatePointer;
+  X := DRMPointerX;
+  Y := DRMPointerY;
+  { The soft keyboard floats above every window and has nothing to scroll.
+    Only a notch over the panel itself is dropped; the rest of the screen
+    still scrolls the window under the pointer, exactly like clicks. }
+  if FSoftKeyboardActive and PtInRect(FSoftPanelRect, Point(X, Y)) then Exit;
+  WI := DRWindowAt(X, Y);
+  if (WI = nil) or (WI.LCLForm = nil) then Exit;
+  LX := X - WI.Left;
+  LY := Y - WI.Top - WI.MenuHeight;
+  if (LX < 0) or (LY < 0)
+     or (LX >= WI.LCLForm.Width) or (LY >= WI.LCLForm.Height) then Exit;
+
+  if Value > 0 then Delta := 120 else Delta := -120;
+  { Shift+wheel is the portable way to ask for horizontal scrolling on a
+    plain wheel mouse; only touchpads report a real horizontal axis. }
+  if (not Horizontal) and (ssShift in DRCurrentShiftState) then
+    Horizontal := True;
+
+  Target := FindControlWhichReceivedEvent(WI.LCLForm, WI.Children, LX, LY);
+  if Target = nil then Target := WI.LCLForm;
+  P := FormPosToControlPos(Target, LX, LY);
+  if DRSendWheelMsg(Target, P.X, P.Y, Delta, Horizontal) then Exit;
+
+  { Nothing consumed it.  TControl.WMMouseWheel calls `inherited` when
+    DoMouseWheel returns False and the chain stops at TWinControl: the LCL
+    does not bubble the wheel to the parent.  Native widgetsets do not need
+    one -- GTK/Qt scroll the viewport inside their own widget -- but
+    CustomDrawn has no native viewport, so a wheel over a TScrollBox item (or
+    over its hosted scrollbar, which has no wheel handling either) would be
+    dropped.  Walk up to the nearest scrolling container and move its bar. }
+  C := Target;
+  while (C <> nil) and (not (C is TScrollingWinControl)) do
+    C := C.Parent;
+  if C = nil then Exit;
+  Scrolled := TScrollingWinControl(C);
+  Step := Mouse.WheelScrollLines;
+  if Step <= 0 then Step := 3;
+  Step := Step * 16;  { ~WheelScrollLines text lines per notch at 96 dpi }
+  if Delta > 0 then Step := -Step;  { wheel up = content moves back }
+  if Horizontal then
+    Scrolled.HorzScrollBar.Position := Scrolled.HorzScrollBar.Position + Step
+  else
+    Scrolled.VertScrollBar.Position := Scrolled.VertScrollBar.Position + Step;
+  FNeedRepaint := True;
+end;
+
 { Replaced below by the full mouse-key handler; declared separately so
   button events can share the same hit-test path. }
 procedure TCDWidgetSet.DRHandleMouseButton(Code: LongWord; Value: LongInt);
@@ -513,9 +697,12 @@ begin
     end;
   end;
 
-  { Soft keyboard owns all clicks while it is active.  It is drawn above
-    the windows, so letting a click fall through would type into whatever
-    happens to sit behind the panel. }
+  { The soft keyboard is an overlay, so it owns the pixels it paints and no
+    others.  Swallowing every click while it is up (the original behaviour)
+    made the whole desktop dead: a click on a form control could not take
+    focus, and since the physical keyboard is also disabled in this mode
+    there was no way left to move the caret to another edit.  A click
+    outside the panel therefore falls through to the window underneath. }
   if FSoftKeyboardActive then
   begin
     if Length(FSoftKeys) = 0 then DRUpdateSoftKeyboardGeometry;
@@ -557,10 +744,17 @@ begin
     end;
     if FSoftPressed >= 0 then
     begin
+      { Release of a press that landed on a key.  Swallow it even when the
+        pointer has left the panel in the meantime, otherwise the release
+        activates whatever control ends up under the pointer. }
       FSoftPressed := -1;
       FNeedRepaint := True;
+      Exit;
     end;
-    Exit;
+    { Inside the panel the click belongs to the keyboard (key gaps, margins,
+      the handle strip).  Outside it, break out to the normal window
+      dispatch below. }
+    if PtInRect(FSoftPanelRect, Point(X, Y)) then Exit;
   end
   else if DRSoftToggleAt(X, Y) then
   begin
@@ -584,7 +778,7 @@ begin
     begin
       if Value <> 0 then
       begin
-        TDRMWindowInfo(FTaskWIs[I]).Visible := True;
+        DRRestoreFromTaskbar(TDRMWindowInfo(FTaskWIs[I]));
         DRRaiseWindow(TDRMWindowInfo(FTaskWIs[I]));
         FNeedRepaint := True;
       end;
@@ -700,6 +894,7 @@ begin
       if PtInRect(WI.CloseBtnRect, Local) then
       begin
         if DRPopupsOpen then DRClosePopups;
+        WI.Minimized := False;
         WI.LCLForm.Close;
         Exit;
       end;
@@ -729,6 +924,7 @@ begin
       end;
       if PtInRect(WI.MinBtnRect, Local) then
       begin
+        WI.Minimized := True;
         WI.Visible := False;
         FNeedRepaint := True;
         Exit;
@@ -926,6 +1122,10 @@ var
 begin
   SetLength(FSoftKeys, 0);
   FSoftToggleRect := Rect(0, 0, 0, 0);
+  { Cleared here, not only when the panel is re-laid out: the hit tests that
+    decide "is this click the keyboard's or the window's" rely on an empty
+    rect meaning "no panel", so a stale rect must never survive. }
+  FSoftPanelRect := Rect(0, 0, 0, 0);
   if DRM = nil then Exit;
 
   if not FSoftKeyboardActive then
@@ -1278,9 +1478,10 @@ end;
   ------------------------------------------------------------------ }
 const
   DRM_MENU_HEIGHT = 26;
-  DRM_MENU_BACK_R = 240; DRM_MENU_BACK_G = 240; DRM_MENU_BACK_B = 240;
-  DRM_MENU_HOT_R = 204;  DRM_MENU_HOT_G = 232;  DRM_MENU_HOT_B = 255;
-  DRM_MENU_LINE_R = 160; DRM_MENU_LINE_G = 160; DRM_MENU_LINE_B = 160;
+  { The strip's colors come from the active drawer palette (see
+    DRDrawMenuBar).  They used to be fixed light-theme constants, which is
+    why a runtime palette switch left the menu bar white while the rest of
+    the window turned dark. }
 
 { Geometry of the menu strip, in screen coordinates (MenuRects holds the
   hit boxes, so both drawing and hit-testing use one convention).  Called
@@ -1329,6 +1530,8 @@ var
   Cap, Prefix: string;
   AccelPos, CharLen, X1, X2: LongInt;
   Hot: Boolean;
+  lPal: TCDColorPalette;
+  lBack, lLine, lHot, lText, lTextDis: TColor;
 begin
   if (WI = nil) or (WI.LCLForm = nil) or (WI.MenuHeight <= 0) then Exit;
   if WI.Left + WI.LCLForm.Width <= 0 then Exit;
@@ -1338,14 +1541,24 @@ begin
     { keep geometry in step with a caption that changed since layout }
     DRUpdateMenuGeometry(WI);
 
+  { Palette-driven, so the strip follows a runtime theme switch like every
+    other surface.  MenuBar/MenuHighlight/MenuText are the system colors the
+    widgetset already resolves through GetSysColor. }
+  lPal := GetDefaultDrawer().FallbackPalette;
+  lBack := ColorToRGB(lPal.MenuBar);
+  lLine := ColorToRGB(lPal.BtnShadow);
+  lHot := ColorToRGB(lPal.MenuHighlight);
+  lText := ColorToRGB(lPal.MenuText);
+  lTextDis := ColorToRGB(lPal.GrayText);
+
   { Strip surface, then a hairline that separates it from the client
     area -- without it the menu bar and the form background merge. }
   DRImageFillRect(ScreenImage, WI.Left, AStripTop,
     WI.Left + WI.LCLForm.Width, AStripTop + WI.MenuHeight,
-    DRM_MENU_BACK_R, DRM_MENU_BACK_G, DRM_MENU_BACK_B);
+    Red(lBack), Green(lBack), Blue(lBack));
   DRImageFillRect(ScreenImage, WI.Left, AStripTop + WI.MenuHeight - 1,
     WI.Left + WI.LCLForm.Width, AStripTop + WI.MenuHeight,
-    DRM_MENU_LINE_R, DRM_MENU_LINE_G, DRM_MENU_LINE_B);
+    Red(lLine), Green(lLine), Blue(lLine));
 
   FillChar(LF, SizeOf(LF), 0);
   LF.lfHeight := -13;
@@ -1365,17 +1578,17 @@ begin
     if Hot then
       DRImageFillRect(ScreenImage, WI.MenuRects[N].Left + 1, AStripTop + 1,
         WI.MenuRects[N].Right - 1, AStripTop + WI.MenuHeight - 1,
-        DRM_MENU_HOT_R, DRM_MENU_HOT_G, DRM_MENU_HOT_B);
+        Red(lHot), Green(lHot), Blue(lHot));
     { '&' marks the accelerator in a Caption; the bar shows the letter
       without it and draws the customary 1px line under it. }
     Cap := M.Items[I].Caption;
     AccelPos := DeleteAmpersands(Cap);
     if M.Items[I].Enabled then
       WLDualTextOut(ScreenDC, WI.MenuRects[N].Left + 11, TxtY,
-        Cap, FontPath, 11, colBlack)
+        Cap, FontPath, 11, TColorToFPColor(lText))
     else
       WLDualTextOut(ScreenDC, WI.MenuRects[N].Left + 11, TxtY,
-        Cap, FontPath, 11, colGray);
+        Cap, FontPath, 11, TColorToFPColor(lTextDis));
     { Underline the accelerator character.  The prefix is measured with the
       same dual-font path that just drew the caption, so the line lands under
       the letter for CJK captions as well as Latin ones (a fixed per-char
@@ -1400,10 +1613,11 @@ begin
           Flush(StdErr);
         end;
         if M.Items[I].Enabled then
-          DRImageFillRect(ScreenImage, X1, TxtY + 2, X2, TxtY + 3, 0, 0, 0)
+          DRImageFillRect(ScreenImage, X1, TxtY + 2, X2, TxtY + 3,
+            Red(lText), Green(lText), Blue(lText))
         else
           DRImageFillRect(ScreenImage, X1, TxtY + 2, X2, TxtY + 3,
-            160, 160, 160);
+            Red(lTextDis), Green(lTextDis), Blue(lTextDis));
       end;
     end;
   end;
@@ -1496,7 +1710,7 @@ procedure TCDWidgetSet.DRDrawWindow(WI: TDRMWindowInfo);
 var
   LF: TLogFont;
   FontPath: string;
-  W, H, Y: LongInt;
+  W, H, Y, SrcX, DstX: LongInt;
   BtnW, BtnH, BtnY, DecorTop, Asc, TxtY, BtnRight: LongInt;
   ShowMin, ShowMax, ShowClose: Boolean;
   TitleR, TitleG, TitleB: Byte;
@@ -1631,17 +1845,30 @@ begin
     strip *and* the menu strip, so its top row lands at ClientTop. }
   if (WI.Image <> nil) and (WI.Left < DRM.Width) and (ClientTop < DRM.Height) then
   begin
-    W := WI.Image.Width;
-    if WI.Left + W > DRM.Width then W := DRM.Width - WI.Left;
-    if WI.Left < 0 then W := W + WI.Left;
+    { Clip both ends in screen space.  A negative WI.Left used to produce a
+      negative destination pointer (writing before the framebuffer line) and
+      took the source from column 0, so the visible part was the window's
+      left edge while its right side vanished -- the reverse of what should
+      be shown.  Skip the off-screen source columns instead. }
+    SrcX := 0;
+    DstX := WI.Left;
+    if DstX < 0 then
+    begin
+      SrcX := -DstX;
+      DstX := 0;
+    end;
+    W := WI.Image.Width - SrcX;
+    if W < 0 then W := 0;
+    if DstX + W > DRM.Width then W := DRM.Width - DstX;
+    if W < 0 then W := 0;
     H := WI.Image.Height;
     if ClientTop + H > DRM.Height then H := DRM.Height - ClientTop;
     if W > 0 then
       for Y := 0 to H - 1 do
         if ClientTop + Y >= 0 then
-          Move(PByte(WI.Image.GetDataLineStart(Y))^,
+          Move(PByte(PtrUInt(WI.Image.GetDataLineStart(Y)) + PtrUInt(SrcX) * 4)^,
             PByte(PtrUInt(ScreenImage.GetDataLineStart(ClientTop + Y)) +
-              PtrUInt(WI.Left) * 4)^,
+              PtrUInt(DstX) * 4)^,
             W * 4);
   end;
 
@@ -2158,8 +2385,11 @@ begin
     for I := 0 to FWindowList.Count - 1 do
     begin
       WI := TDRMWindowInfo(FWindowList[I]);
-      if (WI = nil) or WI.Visible or (WI.LCLForm = nil) or
-         (WI.DecorHeight = 0) then Continue;
+      { Only minimise creates a taskbar entry.  A form hidden by Hide/Close
+        must vanish completely -- showing it here was the "small Form2 box"
+        in the lower-left corner after Close/Hide. }
+      if (WI = nil) or WI.Visible or (not WI.Minimized) or
+         (WI.LCLForm = nil) or (WI.DecorHeight = 0) then Continue;
       R := Rect(8 + Length(FTaskRects) * 168, DRM.Height - 30,
         8 + Length(FTaskRects) * 168 + 160, DRM.Height - 4);
       DRImageFillRect(ScreenImage, R.Left, R.Top, R.Right, R.Bottom,
@@ -2246,6 +2476,22 @@ begin
   if not Any then Exit;
   FNeedRepaint := False;
   DRComposeAndPresent;
+  { A palette/style switch needs one more composition pass: the pass above ran
+    while the control images still held the previous colours, so the screen
+    kept the old faces for every injected control. LCL rebuilds those images
+    between frames, and this pass paints them. }
+  if DRExtraComposePasses > 0 then
+  begin
+    Dec(DRExtraComposePasses);
+    if DRExtraComposePasses = 0 then
+      CDForceDrawAllControlBackgrounds := False;
+    FNeedRepaint := True;
+    for I := 0 to FWindowList.Count - 1 do
+    begin
+      WI := TDRMWindowInfo(FWindowList[I]);
+      if WI <> nil then WI.PendingDraw := True;
+    end;
+  end;
 end;
 
 { ------------------------------------------------------------------

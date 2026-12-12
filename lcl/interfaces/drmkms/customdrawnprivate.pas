@@ -78,6 +78,7 @@ type
   TCDIntfComboBox = class(TCDComboBox)
   protected
     procedure ShowSelectItemDialogResult(ASelectedItem: Integer); override;
+    procedure PrepareControlState; override;
   public
     LCLControl: TCustomComboBox;
   end;
@@ -330,7 +331,7 @@ end;
 
 procedure CallbackMouseMove(AWindowHandle: TCDForm; x, y: Integer; ShiftState: TShiftState = []);
 var
-  lTarget: TWinControl;
+  lTarget, lCDTarget: TWinControl;
   lEventPos: TPoint;
   lOldScrollY: Integer;
   lMsg: TLMessage;
@@ -343,6 +344,7 @@ begin
 
   //DebugLn(Format('[CallbackMouseMove] X=%d Y=%d Control=%s', [X, Y, lTarget.Name]));
 
+  lCDTarget := lTarget;
   lEventPos := FormPosToControlPos(lTarget, x, y);
   LCLSendMouseMoveMsg(lTarget, lEventPos.x, lEventPos.y, ShiftState);
 
@@ -352,6 +354,30 @@ begin
     lTarget := lTarget.Parent;
 
     LCLSendMouseMoveMsg(lTarget, lEventPos.x, lEventPos.y, ShiftState);
+  end;
+
+  { Hover feedback for injected CD controls. TApplication.FMouseControl only
+    ever tracks the host LCL control, so the automatic CM_MOUSEENTER/LEAVE
+    pair never describes the injected CD control reliably: an ENTER sent
+    without a matching LEAVE leaves csfMouseOver latched on every button the
+    pointer has visited. Drive both directions explicitly and keep the last
+    target on the form so switching controls clears the old highlight. }
+  if AWindowHandle.LastMouseDownControl = nil then
+  begin
+    if (AWindowHandle.HoverCDControl <> nil) and
+       (AWindowHandle.HoverCDControl <> lCDTarget) then
+    begin
+      LCLSendMouseLeaveMsg(AWindowHandle.HoverCDControl);
+      AWindowHandle.HoverCDControl := nil;
+    end;
+    if IsIntfControl(lCDTarget) and lCDTarget.Visible then
+    begin
+      if AWindowHandle.HoverCDControl <> lCDTarget then
+      begin
+        LCLSendMouseEnterMsg(lCDTarget);
+        AWindowHandle.HoverCDControl := lCDTarget;
+      end;
+    end;
   end;
 
   { Drive Application's hint mechanism. Other widgetsets (win32, carbon,
@@ -1002,6 +1028,21 @@ end;
 
 { TCDIntfComboBox }
 
+procedure TCDIntfComboBox.PrepareControlState;
+begin
+  inherited PrepareControlState;
+  { The LCL pushes a control's font down through the widgetset SetFont, which
+    this backend does not bridge, so the injected combo keeps its unresolved
+    TFont (Height = 0). Zero height resolves to the small default face, which
+    is why combo text came out visibly smaller than the very same text in an
+    edit -- the injected TEdit happens to end up with the form font. Adopt the
+    LCL control's font once, before the state is built, so the drawer measures
+    and draws with the real size. }
+  if (LCLControl <> nil) and (Font.Height = 0)
+     and (LCLControl.Font.Height <> 0) then
+    Font.Assign(LCLControl.Font);
+end;
+
 procedure TCDIntfComboBox.ShowSelectItemDialogResult(ASelectedItem: Integer);
 begin
   { Assign through the LCL control: TCustomComboBox.SetItemIndex updates
@@ -1011,7 +1052,17 @@ begin
     model stale -- Text and OnChange never updated. }
   if (LCLControl <> nil)
      and (ASelectedItem >= -1) and (ASelectedItem < LCLControl.Items.Count) then
-    LCLControl.ItemIndex := ASelectedItem
+  begin
+    LCLControl.ItemIndex := ASelectedItem;
+    { TCustomComboBox.SetItemIndex only routes to the widgetset's SetItemIndex;
+      it does not emit LM_CHANGED, which is the sole trigger of the LCL's
+      OnChange (TCustomComboBox.LMChanged -> Change). The drmkms backend's
+      SetItemIndex merely updates the injected CD control, so without an
+      explicit LM_CHANGED the LCL's OnChange never fires on a drop-down pick.
+      Send it here so handlers such as the demo's palette switch run. Same
+      pattern as TCDIntfCheckListBox.DoClickCheck above. }
+    LCLSendChangedMsg(LCLControl, 0);
+  end
   else
     inherited ShowSelectItemDialogResult(ASelectedItem);
 end;

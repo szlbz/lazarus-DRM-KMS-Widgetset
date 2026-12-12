@@ -1315,7 +1315,17 @@ begin
   FStateEx.FPRGBColor := TColorToFPColor(FStateEx.RGBColor);
 
   FStateEx.Caption := Caption;
+  { LCL resolves the control font colour once at creation (clWindowText /
+    clBtnText) and never re-resolves it when the flat palette is switched at
+    runtime. Re-apply the live drawer's text colour here so labels, groupbox
+    captions, checkboxes and radio buttons stay legible on dark palettes.
+    With the classic drawer this equals the native WindowText/BtnText colour,
+    so the original appearance is preserved. }
   FStateEx.Font := Font;
+  if csfEnabled in FState then
+    FStateEx.Font.Color := FDrawer.Palette.WindowText
+  else
+    FStateEx.Font.Color := FDrawer.Palette.GrayText;
   FStateEx.AutoSize := AutoSize;
 end;
 

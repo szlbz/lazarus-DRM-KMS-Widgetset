@@ -450,7 +450,9 @@ begin
   else
   begin
     FNameEdit.Text := ExtractFileName(P);
-    ModalResult := mrOk;
+    { Reuse OkClick so the full path is written back to FDlg.FileName
+      (and the file is validated) instead of closing with a stale name. }
+    OkClick(Self);
   end;
 end;
 

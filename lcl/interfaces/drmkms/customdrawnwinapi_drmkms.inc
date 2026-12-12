@@ -984,6 +984,7 @@ begin
 
     SW_MINIMIZE:
       begin
+        WI.Minimized := True;
         WI.Visible := False;
         CDWidgetset.FNeedRepaint := True;
       end;

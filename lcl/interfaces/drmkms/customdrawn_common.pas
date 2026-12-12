@@ -145,6 +145,52 @@ type
       AState: TCDControlState; AStateEx: TCDSpinStateEx); override;
   end;
 
+{ ---------------------------------------------------------------------------
+  Runtime style / palette switching (all three CustomDrawn backends)
+
+  TCDFlatPalette holds the eleven colours used by TCDDrawerFlat. SetCDFlatPalette
+  applies one preset (or a caller-built palette), reloads every registered
+  drawer's Palette+FallbackPalette and invalidates every top-level window so
+  the change is visible without recreating controls. SetCDDefaultStyle does the
+  same for a style switch. Both are safe to call from a button/menu handler.
+  --------------------------------------------------------------------------- }
+type
+  TCDFlatPalette = record
+    Accent, AccentHover, AccentPress: TColor;
+    Face, FaceAlt, HeaderBg: TColor;
+    Border, BorderStrong, Track: TColor;
+    Text, TextDisabled: TColor;
+  end;
+
+  TCDFlatPaletteKind = (
+    fpkLightBlue,   // current default
+    fpkDark,        // dark surface, light text
+    fpkWarmGray,    // warm neutral, muted accent
+    fpkForest,      // green accent
+    fkViolet,       // violet accent
+    fpkAmber,       // amber accent
+    fpkCustom       // caller-supplied palette
+  );
+
+{ Backend hook: force a full framebuffer repaint after a runtime style or
+    palette change.  LCL Invalidate alone is not enough on the framebuffer
+    backends (the cached control images are not re-rendered).  The backend
+    registers this from its initialization section; nil means no backend
+    support (the LCL Invalidate fallback still runs). }
+  TCDForceRepaintProc = procedure;
+
+procedure SetCDDefaultStyle(AStyle: TCDDrawStyle);
+function GetCDDefaultStyle: TCDDrawStyle;
+procedure SetCDFlatPalette(APalette: TCDFlatPaletteKind);
+procedure SetCDFlatPaletteCustom(const APalette: TCDFlatPalette);
+function GetCDFlatPaletteKind: TCDFlatPaletteKind;
+function GetCDFlatPalette: TCDFlatPalette;
+function CDFlatPaletteOf(AKind: TCDFlatPaletteKind): TCDFlatPalette;
+
+var
+  { Set by the DRM/KMS backend at initialization; see TCDForceRepaintProc. }
+  CDForceRepaintProc: TCDForceRepaintProc = nil;
+
 implementation
 
 { Route drawer TextOut calls through the Wayland dual-font callback when it
@@ -1262,8 +1308,16 @@ begin
     { Stop at the text area's bottom edge. The +1 line above is usually only
       partially visible; letting it paint its full height is exactly what
       made the last line clip the bottom frame, because the frame is drawn
-      last and a 1px border cannot cover a 12px tall glyph run. }
-    if lLineTop + lLineHeight > lTextAreaBottom then Break;
+      last and a 1px border cannot cover a 12px tall glyph run.
+
+      A single-line edit has no such "next line": a control can simply be a
+      couple of pixels shorter than the drawer's ideal line height, and a
+      grid's in-place editor is exactly one cell high. Breaking out there
+      painted the frame and the caret but no text at all, so typing into a
+      grid cell looked like it did nothing. Its only line must be painted:
+      the frame comes last and covers the 1-2 pixel overflow. }
+    if lLineTop + lLineHeight > lTextAreaBottom then
+      if AStateEx.Multiline or (i > 0) then Break;
 
     // The text
     ADest.Pen.Style := psClear;
@@ -2806,18 +2860,62 @@ end;
 
 const
   { TColor is $00BBGGRR }
-  FLAT_ACCENT        = $00FF840A; // #0A84FF accent blue
-  FLAT_ACCENT_HOVER  = $00FFB266; // #66B2FF
-  FLAT_ACCENT_PRESS  = $00FFC799; // #99C7FF
-  FLAT_FACE          = $00F7F9FB; // #F7F9FB flat button face
-  FLAT_FACE_ALT      = $00EEF2F6; // #EEF2F6 subtle raised face
-  FLAT_HEADER_BG     = $00F5F0EB; // #EBF0F5 fixed row/column background (visible tint)
-  FLAT_BORDER        = $00D8DEE5; // #D8DEE5 neutral border
-  FLAT_BORDER_STRONG = $00B0BAC6; // #B0BAC6 pressed/checked border
-  FLAT_TRACK         = $00ECEFF3; // #ECEFF3 groove / scrollbar track
-  FLAT_TEXT          = $00272C33; // #272C33 primary text
-  FLAT_TEXT_DISABLED = $009AA4B0; // #9AA4B0 disabled text
   FLAT_CORNER        = 3;
+
+  { Preset flat palettes. TColor is $00BBGGRR. }
+  CDFlatPresets: array[TCDFlatPaletteKind] of TCDFlatPalette = (
+    { fpkLightBlue }
+    (Accent:$00FF840A; AccentHover:$00FFB266; AccentPress:$00FFC799;
+     Face:$00F7F9FB; FaceAlt:$00EEF2F6; HeaderBg:$00F5F0EB;
+     Border:$00D8DEE5; BorderStrong:$00B0BAC6; Track:$00ECEFF3;
+     Text:$00272C33; TextDisabled:$009AA4B0),
+    { fpkDark }
+    (Accent:$00FFA95A; AccentHover:$00FFBE7F; AccentPress:$00FFD2A8;
+     Face:$002B2623; FaceAlt:$0038312D; HeaderBg:$00423A34;
+     Border:$00544A43; BorderStrong:$007A6D63; Track:$00221E1B;
+     Text:$00EDE9E6; TextDisabled:$00A39990),
+    { fpkWarmGray }
+    (Accent:$008A7A6B; AccentHover:$00A49586; AccentPress:$00BFB2A5;
+     Face:$00F2F5F7; FaceAlt:$00E6EBEF; HeaderBg:$00DFE7ED;
+     Border:$00CAD2D8; BorderStrong:$00A6B0B8; Track:$00E8EDF1;
+     Text:$0032363A; TextDisabled:$00828C94),
+    { fpkForest }
+    (Accent:$005B9E2E; AccentHover:$0073B643; AccentPress:$008ECB6B;
+     Face:$00F7FAF6; FaceAlt:$00EFF4ED; HeaderBg:$00ECF3EA;
+     Border:$00D8E5D4; BorderStrong:$00B2C9AA; Track:$00F0F5EF;
+     Text:$002B3325; TextDisabled:$0098A58F),
+    { fkViolet }
+    (Accent:$00D65C7B; AccentHover:$00E47C98; AccentPress:$00F0A4B9;
+     Face:$00FCF8F9; FaceAlt:$00F7EEF1; HeaderBg:$00F9EEF2;
+     Border:$00EAD9DE; BorderStrong:$00D6B1BD; Track:$00F9F0F3;
+     Text:$00382A2F; TextDisabled:$00A38D95),
+    { fpkAmber }
+    (Accent:$000A73B8; AccentHover:$00208DD1; AccentPress:$004AACE8;
+     Face:$00F6F9FB; FaceAlt:$00E9F0F5; HeaderBg:$00E8F2F8;
+     Border:$00CADAE5; BorderStrong:$009EB7C7; Track:$00EAF1F6;
+     Text:$00262D33; TextDisabled:$0084919B),
+    { fpkCustom: initialised from the LightBlue preset }
+    (Accent:$00FF840A; AccentHover:$00FFB266; AccentPress:$00FFC799;
+     Face:$00F7F9FB; FaceAlt:$00EEF2F6; HeaderBg:$00F5F0EB;
+     Border:$00D8DEE5; BorderStrong:$00B0BAC6; Track:$00ECEFF3;
+     Text:$00272C33; TextDisabled:$009AA4B0)
+  );
+
+var
+  { Runtime-mutable flat colours. All TCDDrawerFlat instances read these;
+    change them only through SetCDFlatPalette / SetCDFlatPaletteCustom. }
+  FLAT_ACCENT        : TColor = $00FF840A;
+  FLAT_ACCENT_HOVER  : TColor = $00FFB266;
+  FLAT_ACCENT_PRESS  : TColor = $00FFC799;
+  FLAT_FACE          : TColor = $00F7F9FB;
+  FLAT_FACE_ALT      : TColor = $00EEF2F6;
+  FLAT_HEADER_BG     : TColor = $00F5F0EB;
+  FLAT_BORDER        : TColor = $00D8DEE5;
+  FLAT_BORDER_STRONG : TColor = $00B0BAC6;
+  FLAT_TRACK         : TColor = $00ECEFF3;
+  FLAT_TEXT          : TColor = $00272C33;
+  FLAT_TEXT_DISABLED : TColor = $009AA4B0;
+  CDFlatPaletteKind  : TCDFlatPaletteKind = fpkLightBlue;
 
 type
   TCDDrawerFlat = class(TCDDrawerCommon)
@@ -2881,6 +2979,18 @@ begin
   Palette.ScrollBar    := FLAT_TRACK;
   Palette.AppWorkspace := FLAT_FACE_ALT;
   Palette.Form         := FLAT_FACE;
+  { Extended mappings so dark/high-contrast presets stay coherent in menus,
+    captions and disabled text, which TCDDrawerCommon paints itself. }
+  Palette.Menu                  := FLAT_FACE;
+  Palette.MenuBar               := FLAT_FACE_ALT;
+  Palette.Background            := FLAT_FACE_ALT;
+  Palette.ActiveCaption         := FLAT_HEADER_BG;
+  Palette.InactiveCaption       := FLAT_FACE_ALT;
+  Palette.GradientActiveCaption := FLAT_HEADER_BG;
+  Palette.GradientInactiveCaption := FLAT_FACE_ALT;
+  Palette.GrayText              := FLAT_TEXT_DISABLED;
+  Palette.InactiveCaptionText   := FLAT_TEXT_DISABLED;
+  Palette.InfoBk                := FLAT_FACE;
 end;
 
 procedure TCDDrawerFlat.DrawFocusRect(ADest: TFPCustomCanvas; ADestPos: TPoint; ASize: TSize);
@@ -2939,7 +3049,10 @@ begin
   lGlyphLeftSpacing := 0;
   lGlyphExtra := 0;
 
-  { Flat face + single border, state-driven colour only -- no 3D bevel }
+  { Flat face + single border, state-driven colour only -- no 3D bevel.
+    Priority: pressed > hover > normal.  Keyboard focus deliberately gets
+    NO distinct look: users reported a lingering focus frame after clicking,
+    and asked for it to be removed completely. }
   if not (csfEnabled in AState) then
   begin
     lFace := FLAT_FACE_ALT;
@@ -2975,9 +3088,31 @@ begin
   ADest.Line(0, ASize.cy - 1, ASize.cx - 1, ASize.cy - 1);
   ADest.Line(ASize.cx - 1, 0, ASize.cx - 1, ASize.cy - 1);
 
+  { Inner hover ring.  Flat buttons have no bevel, so the fill + border shift
+    alone is subtle; an inset accent ring makes the hover change obvious.
+    Keyboard focus intentionally draws nothing on request. }
+  if (ASize.cx > 6) and (ASize.cy > 6) then
+    if (csfMouseOver in AState) and (csfEnabled in AState)
+      and not (csfSunken in AState) then
+    begin
+      ADest.Pen.Style := psSolid;
+      ADest.Pen.FPColor := TColorToFPColor(FLAT_ACCENT);
+      ADest.Line(2, 2, ASize.cx - 3, 2);
+      ADest.Line(2, 2, 2, ASize.cy - 3);
+      ADest.Line(2, ASize.cy - 3, ASize.cx - 3, ASize.cy - 3);
+      ADest.Line(ASize.cx - 3, 2, ASize.cx - 3, ASize.cy - 3);
+    end;
+
   if ADest is TCanvas then
   begin
     ADest.Font.Assign(AStateEx.Font);
+    { The control font colour is resolved from clBtnText at creation time and
+      stays dark even after a dark palette is applied. Force the caption onto
+      the live flat palette so text remains legible on every scheme. }
+    if csfEnabled in AState then
+      TCanvas(ADest).Font.Color := FLAT_TEXT
+    else
+      TCanvas(ADest).Font.Color := FLAT_TEXT_DISABLED;
     Str := AStateEx.Caption;
     AccelPos := DeleteAmpersands(Str);
     if AStateEx.Glyph.Empty then
@@ -3343,7 +3478,14 @@ begin
   ADest.Rectangle(Bounds(FCaptionMiddle, 0, lTextSize.cx + 6, FCaptionMiddle + 1));
 
   ADest.Brush.Style := bsClear;
-  if ADest is TCanvas then CDTextOutSafe(ADest, FCaptionMiddle+3, 0, lCaption);
+  if ADest is TCanvas then
+  begin
+    { The caption colour must follow the live flat palette, not the
+      control font colour frozen at creation time. }
+    TCanvas(ADest).Font.Assign(AStateEx.Font);
+    TCanvas(ADest).Font.Color := AStateEx.Font.Color;
+    CDTextOutSafe(ADest, FCaptionMiddle+3, 0, lCaption);
+  end;
 end;
 
 procedure TCDDrawerFlat.DrawTab(ADest: TCanvas; ADestPos: TPoint; ASize: TSize;
@@ -3401,19 +3543,49 @@ end;
 procedure TCDDrawerFlat.DrawSlider(ADest: TCanvas; ADestPos: TPoint; ASize: TSize;
   AState: TCDControlState);
 var
-  lSpacing5, lSpacing10: Integer;
+  lThick, lCenter, lTop, lBottom, lTriH, lTriHalf, lCross: Integer;
+  lPoints: array[0..2] of TPoint;
 begin
-  lSpacing5 := (ASize.cx-1) div 2;
-  lSpacing10 := ASize.cx-1;
-  ADest.Pen.Style := psSolid;
-  ADest.Pen.Color := FLAT_ACCENT;
+  { Flat equivalent of the classic trackbar thumb: a bold accent stem that
+    runs across the track plus a filled triangle pointing at the ticks.
+    Horizontal bar -> vertical line + downward triangle (the shape used by
+    the reference screenshot); vertical bar -> rotated 90 degrees.
+    Dimensions are derived from the ASize passed by DrawTrackBar (11 x 22)
+    so the thumb fills the track width like the reference image, instead of
+    the previous 2px stem / 6px triangle which read as too small. }
+  lCross := Max(7, Min(ASize.cx, ASize.cy));
+  lThick := Max(6, lCross - 1);
+  lTriH := Max(8, lCross - 1);
+  lTriHalf := lThick div 2;
+  ADest.Pen.Style := psClear;
   ADest.Brush.Style := bsSolid;
+  ADest.Brush.Color := FLAT_ACCENT;
+
   if csfHorizontal in AState then
-    ADest.Rectangle(Bounds(ADestPos.X, ADestPos.Y + lSpacing5 div 2,
-      Max(1, lSpacing10), Max(2, lSpacing5)))
+  begin
+    lCenter := ADestPos.X + ASize.cx div 2;
+    lTop := ADestPos.Y;
+    lBottom := ADestPos.Y + ASize.cy;
+    ADest.Rectangle(Bounds(lCenter - lThick div 2, lTop,
+      lThick, Max(1, lBottom - lTop - lTriH)));
+    lTriHalf := Min(lTriHalf, Max(2, lThick div 2));
+    lPoints[0] := Point(lCenter - lTriHalf, lBottom - lTriH);
+    lPoints[1] := Point(lCenter + lTriHalf, lBottom - lTriH);
+    lPoints[2] := Point(lCenter, lBottom);
+  end
   else
-    ADest.Rectangle(Bounds(ADestPos.X + lSpacing5 div 2, ADestPos.Y,
-      Max(2, lSpacing5), Max(1, lSpacing10)));
+  begin
+    lCenter := ADestPos.Y + ASize.cy div 2;
+    lTop := ADestPos.X;
+    lBottom := ADestPos.X + ASize.cx;
+    ADest.Rectangle(Bounds(lTop, lCenter - lThick div 2,
+      Max(1, lBottom - lTop - lTriH), lThick));
+    lTriHalf := Min(lTriHalf, Max(2, lThick div 2));
+    lPoints[0] := Point(lBottom - lTriH, lCenter - lTriHalf);
+    lPoints[1] := Point(lBottom - lTriH, lCenter + lTriHalf);
+    lPoints[2] := Point(lBottom, lCenter);
+  end;
+  ADest.Polygon(lPoints);
 end;
 
 procedure TCDDrawerFlat.DrawArrow(ADest: TCanvas; ADestPos: TPoint;
@@ -3462,6 +3634,132 @@ begin
 end;
 
 { TCDListViewDrawerCommon }
+
+{ ---------- Runtime style / palette switching ---------- }
+
+{ A runtime palette change must re-create every cached control image: the
+  framebuffer backends re-run LCL paint only for a TCDWinControl whose
+  InvalidateCount is non-zero. Invalidating the form alone leaves every child
+  blitting its old bitmap with the previous palette, so the whole tree is
+  invalidated here.
+
+  Control colours are deliberately left symbolic (clBtnFace, clWindowText, ...).
+  They are resolved on every paint through TCDWidgetSet.GetSysColor, which
+  reads the drawer's FallbackPalette - already refreshed by
+  CDRefreshAllDrawers before this runs. Writing the resolved RGB back into the
+  controls would freeze the current palette: after the first switch no control
+  would still hold a system colour, and every later switch would repaint the
+  drawer chrome only. }
+procedure CDInvalidateWinControlTree(AControl: TWinControl);
+var
+  i: Integer;
+begin
+  if AControl = nil then Exit;
+  AControl.Invalidate;
+  for i := 0 to AControl.ControlCount - 1 do
+    if AControl.Controls[i] is TWinControl then
+      CDInvalidateWinControlTree(TWinControl(AControl.Controls[i]));
+end;
+
+procedure CDInvalidateAllWindows;
+var
+  i: Integer;
+begin
+  for i := 0 to Screen.CustomFormCount - 1 do
+    CDInvalidateWinControlTree(Screen.CustomForms[i]);
+  { Framebuffer backends need an explicit full repaint after the LCL images
+    have been rebuilt, so the new control images reach the framebuffer. }
+  if Assigned(CDForceRepaintProc) then CDForceRepaintProc();
+end;
+
+procedure CDRefreshAllDrawers;
+var
+  i: Integer;
+  lDrawer: TCDDrawer;
+begin
+  for i := Ord(Low(TCDDrawStyle)) to Ord(High(TCDDrawStyle)) do
+  begin
+    lDrawer := GetDrawer(TCDDrawStyle(i));
+    if lDrawer <> nil then
+    begin
+      lDrawer.LoadPalette;
+      lDrawer.FallbackPalette.Assign(lDrawer.Palette);
+    end;
+  end;
+  CDInvalidateAllWindows;
+end;
+
+function CDFlatPaletteOf(AKind: TCDFlatPaletteKind): TCDFlatPalette;
+begin
+  Result := CDFlatPresets[AKind];
+end;
+
+procedure CDApplyFlatPalette(const APalette: TCDFlatPalette);
+begin
+  FLAT_ACCENT        := APalette.Accent;
+  FLAT_ACCENT_HOVER  := APalette.AccentHover;
+  FLAT_ACCENT_PRESS  := APalette.AccentPress;
+  FLAT_FACE          := APalette.Face;
+  FLAT_FACE_ALT      := APalette.FaceAlt;
+  FLAT_HEADER_BG     := APalette.HeaderBg;
+  FLAT_BORDER        := APalette.Border;
+  FLAT_BORDER_STRONG := APalette.BorderStrong;
+  FLAT_TRACK         := APalette.Track;
+  FLAT_TEXT          := APalette.Text;
+  FLAT_TEXT_DISABLED := APalette.TextDisabled;
+end;
+
+procedure SetCDFlatPalette(APalette: TCDFlatPaletteKind);
+begin
+  DebugLn('[CD-PALETTE] SetCDFlatPalette request=', IntToStr(Ord(APalette)),
+    ' current=', IntToStr(Ord(CDFlatPaletteKind)));
+  if (APalette = fpkCustom) or (APalette = CDFlatPaletteKind) then Exit;
+  CDFlatPaletteKind := APalette;
+  CDApplyFlatPalette(CDFlatPresets[APalette]);
+  CDRefreshAllDrawers;
+  DebugLn('[CD-PALETTE] applied=', IntToStr(Ord(APalette)),
+    ' accent=', IntToHex(FLAT_ACCENT, 8));
+end;
+
+procedure SetCDFlatPaletteCustom(const APalette: TCDFlatPalette);
+begin
+  CDApplyFlatPalette(APalette);
+  CDFlatPaletteKind := fpkCustom;
+  CDRefreshAllDrawers;
+end;
+
+function GetCDFlatPaletteKind: TCDFlatPaletteKind;
+begin
+  Result := CDFlatPaletteKind;
+end;
+
+function GetCDFlatPalette: TCDFlatPalette;
+begin
+  Result.Accent        := FLAT_ACCENT;
+  Result.AccentHover   := FLAT_ACCENT_HOVER;
+  Result.AccentPress   := FLAT_ACCENT_PRESS;
+  Result.Face          := FLAT_FACE;
+  Result.FaceAlt       := FLAT_FACE_ALT;
+  Result.HeaderBg      := FLAT_HEADER_BG;
+  Result.Border        := FLAT_BORDER;
+  Result.BorderStrong  := FLAT_BORDER_STRONG;
+  Result.Track         := FLAT_TRACK;
+  Result.Text          := FLAT_TEXT;
+  Result.TextDisabled  := FLAT_TEXT_DISABLED;
+end;
+
+procedure SetCDDefaultStyle(AStyle: TCDDrawStyle);
+begin
+  if (AStyle = dsDefault) or (GetDrawer(AStyle) = nil) then Exit;
+  if DefaultStyle = AStyle then Exit;
+  DefaultStyle := AStyle;
+  CDRefreshAllDrawers;
+end;
+
+function GetCDDefaultStyle: TCDDrawStyle;
+begin
+  Result := DefaultStyle;
+end;
 
 initialization
   RegisterDrawer(TCDDrawerCommon.Create, dsCommon);

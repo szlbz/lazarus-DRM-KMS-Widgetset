@@ -47,6 +47,10 @@ type
     HoverMenuIndex: LongInt;
     Title: string;
     Maximized: Boolean;
+    { True only when the user pressed the minimise button.  Distinguishes a
+      minimised window (which gets a taskbar entry) from a form hidden by
+      Hide/Close (which must disappear completely). }
+    Minimized: Boolean;
     SavedLeft, SavedTop, SavedWidth, SavedHeight: LongInt;
     { SW_SHOWFULLSCREEN: the client area covers the whole framebuffer and
       the CSD strip (title bar and menu strip) is suppressed while the flag
@@ -80,6 +84,13 @@ function DRMTimerfdSettime(Fd, Flags: cint;
 function DRMDumpEnabled: Boolean;
 procedure DRMDumpFrame(FirstLine: PByte; LineStride, AWidth, AHeight: Integer);
 
+{ Number of extra composition passes still owed to a runtime palette/style
+  switch. A switch invalidates the cached control images, but the first pass
+  composites them before LCL has rebuilt them, so the old faces stay on
+  screen until the widgetset paints once more. }
+var
+  DRExtraComposePasses: Integer;
+
 implementation
 
 constructor TDRMWindowInfo.Create;
@@ -89,6 +100,7 @@ begin
   MenuHeight := 0;
   HoverMenuIndex := -1;
   Visible := False;
+  Minimized := False;
 end;
 
 function DRMTimerfdCreate(ClockId, Flags: cint): cint;
