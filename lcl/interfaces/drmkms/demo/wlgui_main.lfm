@@ -98,14 +98,12 @@ object DemoForm: TDemoForm
       Alignment = taLeftJustify
       BevelOuter = bvNone
       Caption = ' 就绪'
-      VerticalAlignment = taAlignTop
       Width = 660
     end
     object StatusLive: TPanel
       Align = alClient
       Alignment = taRightJustify
       BevelOuter = bvNone
-      VerticalAlignment = taAlignTop
     end
   end
   object Pages: TPageControl
@@ -170,6 +168,29 @@ object DemoForm: TDemoForm
           Top = 58
           Width = 100
           OnClick = ClearClick
+        end
+        object LabelPalette: TStaticText
+          AutoSize = False
+          Caption = '配色：'
+          Height = 28
+          Left = 495
+          Top = 61
+          Width = 60
+        end
+        object PaletteCombo: TComboBox
+          Height = 32
+          Left = 560
+          Top = 58
+          Width = 200
+          Items.Strings = (
+            '浅色蓝'
+            '深色'
+            '暖灰'
+            '森林绿'
+            '紫罗兰'
+            '琥珀')
+          ItemIndex = 0
+          OnChange = PaletteComboChange
         end
         object GroupList: TGroupBox
           Caption = '列表与下拉框'
@@ -780,6 +801,38 @@ object DemoForm: TDemoForm
           Width = 105
           OnClick = TaskDlgClick
         end
+        object BtnForm2Show: TButton
+          Caption = '显示窗口二'
+          Height = 36
+          Left = 20
+          Top = 505
+          Width = 130
+          OnClick = Form2ShowClick
+        end
+        object BtnForm2Hide: TButton
+          Caption = '隐藏窗口二'
+          Height = 36
+          Left = 160
+          Top = 505
+          Width = 130
+          OnClick = Form2HideClick
+        end
+        object BtnForm2Close: TButton
+          Caption = '关闭窗口二'
+          Height = 36
+          Left = 300
+          Top = 505
+          Width = 130
+          OnClick = Form2CloseClick
+        end
+        object BtnForm2Bounds: TButton
+          Caption = '窗口二越界'
+          Height = 36
+          Left = 440
+          Top = 505
+          Width = 130
+          OnClick = Form2BoundsClick
+        end
         object FExtStatus: TPanel
           Alignment = taLeftJustify
           BevelOuter = bvNone
@@ -787,8 +840,7 @@ object DemoForm: TDemoForm
           Font.Size = 11
           Height = 34
           Left = 20
-          Top = 520
-          VerticalAlignment = taAlignTop
+          Top = 548
           Width = 860
         end
         object FGrid: TStringGrid
@@ -796,7 +848,7 @@ object DemoForm: TDemoForm
           Height = 100
           Left = 640
           RowCount = 3
-          Top = 404
+          Top = 440
           Width = 190
         end
       end

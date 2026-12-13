@@ -29,7 +29,7 @@ uses
   Classes, SysUtils, Forms, Controls, Graphics, Dialogs, StdCtrls, ExtCtrls,
   ComCtrls, Menus, Clipbrd, LCLType, LCLProc, Math, Calendar, Grids,
   Spin, CheckLst, Buttons, PairSplitter, ColorBox, DB, DBGrids, BufDataset,
-  wlgui_sqlite;
+  customdrawn_common, wlgui_sqlite, wlgui_second;
 
 type
   { TDemoForm }
@@ -53,11 +53,13 @@ type
 
     { page 1 -- standard controls }
     LabelInput: TStaticText;
+    LabelPalette: TStaticText;
     FEdit: TEdit;
     BtnClick, BtnShowMsg, BtnCopy, BtnPaste, BtnClear: TButton;
     GroupList: TGroupBox;
     LabelCombo: TStaticText;
     FCombo: TComboBox;
+    PaletteCombo: TComboBox;
     FList: TListBox;
     FRadioGroup: TRadioGroup;
     GroupSelect: TGroupBox;
@@ -101,6 +103,7 @@ type
     FLV: TListView;
     FCal: TCalendar;
     BtnOpenFile, BtnSaveFile, BtnColor, BtnFont, BtnHint, BtnTask: TButton;
+    BtnForm2Show, BtnForm2Hide, BtnForm2Close, BtnForm2Bounds: TButton;
     FExtStatus: TPanel;
     FGrid: TStringGrid;
 
@@ -109,6 +112,7 @@ type
     { ---------- events bound by the .lfm ----------
       Event handlers must also be published for the streaming reader. }
     procedure FormActivate(Sender: TObject);
+    procedure PaletteComboChange(Sender: TObject);
     procedure ExitClick(Sender: TObject);
     procedure AboutClick(Sender: TObject);
     procedure MenuPageClick(Sender: TObject);
@@ -128,6 +132,10 @@ type
     procedure FontDlgClick(Sender: TObject);
     procedure HintClick(Sender: TObject);
     procedure TaskDlgClick(Sender: TObject);
+    procedure Form2ShowClick(Sender: TObject);
+    procedure Form2HideClick(Sender: TObject);
+    procedure Form2CloseClick(Sender: TObject);
+    procedure Form2BoundsClick(Sender: TObject);
     procedure CalChange(Sender: TObject);
     procedure TreeClick(Sender: TObject);
     procedure ListClick(Sender: TObject);
@@ -575,6 +583,16 @@ begin
   if (P >= 0) and (P < Pages.PageCount) then
     Pages.ActivePageIndex := P;
 
+  { Reference capture: DRDEMO_PALETTE starts the demo in a given flat palette
+    so the intended colours can be compared with what a runtime switch
+    produces. }
+  P := StrToIntDef(GetEnvironmentVariable('DRDEMO_PALETTE'), -1);
+  if (P >= 0) and (P < Ord(High(TCDFlatPaletteKind))) then
+  begin
+    PaletteCombo.ItemIndex := P;
+    SetCDFlatPalette(TCDFlatPaletteKind(P));
+  end;
+
   Log('DRM/KMS LCL 综合演示已启动');
   { Focus cannot be set from the constructor: the handle is still being
     created.  TimerTick does it on the first tick, once the form is shown. }
@@ -584,6 +602,11 @@ end;
 procedure TDemoForm.FormActivate(Sender: TObject);
 begin
   FEdit.SetFocus;
+end;
+
+procedure TDemoForm.PaletteComboChange(Sender: TObject);
+begin
+  SetCDFlatPalette(TCDFlatPaletteKind(PaletteCombo.ItemIndex));
 end;
 
 procedure TDemoForm.AppException(Sender: TObject; E: Exception);
@@ -640,6 +663,7 @@ begin
   It := FLV.Items.Add; It.Caption := 'AI-5001'; It.SubItems.Add('3.7');
     It.SubItems.Add('pH'); It.SubItems.Add('正常');
 
+  FGrid.Options := FGrid.Options + [goEditing];
   FGrid.Cells[0, 0] := 'A';
   FGrid.Cells[1, 0] := 'B';
   FGrid.Cells[2, 0] := 'C';
@@ -1847,6 +1871,36 @@ end;
 procedure TDemoForm.ExitClick(Sender: TObject);
 begin
   Close;
+end;
+
+procedure TDemoForm.Form2ShowClick(Sender: TObject);
+begin
+  if SecondForm = nil then
+    Application.CreateForm(TSecondForm, SecondForm);
+  SecondForm.Show;
+  SecondForm.BringToFront;
+end;
+
+procedure TDemoForm.Form2HideClick(Sender: TObject);
+begin
+  if SecondForm <> nil then
+    SecondForm.Hide;
+end;
+
+procedure TDemoForm.Form2CloseClick(Sender: TObject);
+begin
+  if SecondForm <> nil then
+    SecondForm.Close;
+end;
+
+procedure TDemoForm.Form2BoundsClick(Sender: TObject);
+begin
+  if SecondForm = nil then
+    Application.CreateForm(TSecondForm, SecondForm);
+  if not SecondForm.Visible then
+    SecondForm.Show;
+  SecondForm.Left := -160;
+  SecondForm.Top := 90;
 end;
 
 end.
