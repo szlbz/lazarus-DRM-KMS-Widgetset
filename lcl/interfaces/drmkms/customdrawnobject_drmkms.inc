@@ -2199,7 +2199,7 @@ begin
       begin
         DRImageFillRect(ScreenImage, DRM.Width - 32, DRM.Height - 28,
           DRM.Width - 8, DRM.Height - 6, 58, 92, 140);
-        Glyph := '中';
+        Glyph := '拼';
       end;
   end;
   { Centre the glyph horizontally in the 24 px tag block: a CJK advance is
