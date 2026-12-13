@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CONFIG>
+  <ProjectSession>
+    <PathDelim Value="\"/>
+    <Version Value="12"/>
+    <BuildModes Active="Default"/>
+    <Units>
+      <Unit>
+        <Filename Value="drmkms_gui_demo.lpr"/>
+        <IsPartOfProject Value="True"/>
+        <UsageCount Value="23"/>
+      </Unit>
+      <Unit>
+        <Filename Value="wlgui_main.pas"/>
+        <IsPartOfProject Value="True"/>
+        <ComponentName Value="DemoForm"/>
+        <HasResources Value="True"/>
+        <ResourceBaseClass Value="Form"/>
+        <IsVisibleTab Value="True"/>
+        <UsageCount Value="23"/>
+        <Loaded Value="True"/>
+        <LoadedDesigner Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="wlgui_sqlite.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UsageCount Value="23"/>
+      </Unit>
+      <Unit>
+        <Filename Value="wlgui_main.lfm"/>
+        <IsPartOfProject Value="True"/>
+        <UsageCount Value="23"/>
+        <DefaultSyntaxHighlighter Value="LFM"/>
+      </Unit>
+      <Unit>
+        <Filename Value="..\customdrawnint.pas"/>
+        <UnitName Value="CustomDrawnInt"/>
+        <EditorIndex Value="1"/>
+        <TopLine Value="318"/>
+        <CursorPos X="10" Y="331"/>
+        <UsageCount Value="12"/>
+        <Loaded Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="..\customdrawnobject_drmkms.inc"/>
+        <EditorIndex Value="3"/>
+        <TopLine Value="1102"/>
+        <CursorPos X="12" Y="1102"/>
+        <UsageCount Value="12"/>
+        <Loaded Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="..\customdrawnwinapi_drmkms.inc"/>
+        <EditorIndex Value="2"/>
+        <TopLine Value="543"/>
+        <CursorPos X="10" Y="550"/>
+        <UsageCount Value="10"/>
+        <Loaded Value="True"/>
+      </Unit>
+    </Units>
+    <JumpHistory HistoryIndex="2">
+      <Position>
+        <Filename Value="..\customdrawnint.pas"/>
+      </Position>
+      <Position>
+        <Filename Value="..\customdrawnint.pas"/>
+        <Caret Line="331" Column="30" TopLine="316"/>
+      </Position>
+      <Position>
+        <Filename Value="..\customdrawnint.pas"/>
+        <Caret Line="331" Column="10" TopLine="316"/>
+      </Position>
+    </JumpHistory>
+    <RunParams>
+      <FormatVersion Value="2"/>
+      <Modes ActiveMode=""/>
+    </RunParams>
+  </ProjectSession>
+</CONFIG>
