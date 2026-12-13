@@ -76,6 +76,13 @@ const
   // Default Colors
   TCDBUTTON_DEFAULT_COLOR = $10000;
 
+{ Set by keyboard Tab navigation, cleared by pointer input or by activating a
+  button (Return/Space). The drmkms renderer draws a focus ring on the focused
+  button only while this is true -- keyboard navigation only -- so a pointer
+  click never leaves a lingering ring. }
+var
+  CDKeyboardNavFocus: Boolean = False;
+
 type
 
   TCDDrawStyle = (
@@ -543,6 +550,12 @@ var
     widgetset need it and must not depend on each other. }
   CDSelectItemWidth: Integer = 0;
 
+  { Keyboard (Tab) focus indicator for LCL buttons. The drmkms composer draws
+    a focus ring on this button; nil when no keyboard-focused button. Set on
+    Tab navigation, cleared by pointer input or Return/Space. drmkms. }
+  CDFocusedButton: TCustomButton = nil;
+procedure CDSetButtonFocusMark(AButton: TCustomButton; AApply: Boolean);
+
 implementation
 
 var
@@ -553,6 +566,17 @@ procedure RegisterDrawer(ADrawer: TCDDrawer; AStyle: TCDDrawStyle);
 begin
   if RegisteredDrawers[AStyle] <> nil then RegisteredDrawers[AStyle].Free;
   RegisteredDrawers[AStyle] := ADrawer;
+end;
+
+procedure CDSetButtonFocusMark(AButton: TCustomButton; AApply: Boolean);
+begin
+  if AApply then
+  begin
+    if AButton = nil then CDFocusedButton := nil
+    else CDFocusedButton := AButton;
+  end
+  else
+    CDFocusedButton := nil;
 end;
 
 function GetDefaultDrawer: TCDDrawer;

@@ -29,6 +29,13 @@ function DRPhraseByPinyin(const S: string; AOut: TStrings;
 function DRPhraseByWubi(const S: string; AOut: TStrings;
   AMax: Integer = 9): Boolean;
 
+{ Every word whose wubi86 code begins with S, most frequent first, at most
+  AMax of them.  S may be one to four letters: an incomplete code such as
+  "klw" finds 别人/中国人/跨国公司/... just like the external 五笔外挂
+  输入法 does with Copy(code, 1, Length(typed)). }
+function DRPhraseByWubiPrefix(const S: string; AOut: TStrings;
+  AMax: Integer = 9): Boolean;
+
 implementation
 
 uses
@@ -240129,6 +240136,35 @@ begin
   while (I < WbCount) and (AOut.Count < AMax) do
   begin
     if WbKeys[ByWb[I]] <> S then Break;
+    AOut.Add(Words[ByWb[I]]);
+    Result := True;
+    Inc(I);
+  end;
+end;
+
+function DRPhraseByWubiPrefix(const S: string; AOut: TStrings;
+  AMax: Integer): Boolean;
+var
+  Lo, Hi, Mid, I, N: Integer;
+begin
+  Result := False;
+  if (S = '') or (AOut = nil) or (AMax <= 0) then Exit;
+  N := Length(S);
+  { Binary-search the first code >= S, then walk while S is a prefix.
+    The ByWb order is a plain string sort, so every code beginning with S
+    sits in one contiguous run starting at that position. }
+  Lo := 0;
+  Hi := WbCount;
+  while Lo < Hi do
+  begin
+    Mid := (Lo + Hi) div 2;
+    if CompareStr(WbKeys[ByWb[Mid]], S) < 0 then Lo := Mid + 1
+    else Hi := Mid;
+  end;
+  I := Lo;
+  while (I < WbCount) and (AOut.Count < AMax) do
+  begin
+    if Copy(WbKeys[ByWb[I]], 1, N) <> S then Break;
     AOut.Add(Words[ByWb[I]]);
     Result := True;
     Inc(I);

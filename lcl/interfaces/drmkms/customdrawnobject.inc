@@ -87,6 +87,14 @@ begin
     else if CDNeedsKeyboardInput(ALCLControl) then
       ShowVirtualKeyboard();
 
+    { Mark the keyboard-focused button so the drmkms composer can draw a
+      focus ring on it. Pointer clicks clear CDKeyboardNavFocus, so they
+      never mark a button and no ring lingers after a click. }
+    if CDKeyboardNavFocus and (ALCLControl is TCustomButton) then
+      CDSetButtonFocusMark(TCustomButton(ALCLControl), True)
+    else
+      CDSetButtonFocusMark(nil, False);
+
     // Invalidate the entire window to reflect the focus change
     LCLIntf.InvalidateRect(lForm.Handle, nil, False);
   end;

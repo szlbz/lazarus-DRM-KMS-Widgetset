@@ -248,6 +248,10 @@ var
   lNow: LongWord;
   lIsDblClick: Boolean;
 begin
+  { Any pointer press means we are no longer in pure keyboard navigation;
+    clear the focus mark so it cannot linger after a click. }
+  CDKeyboardNavFocus := False;
+  CDSetButtonFocusMark(nil, False);
   if AWindowHandle.InputDisabled then Exit;
 {  // if mouse-click, focus-change, mouse-click, cursor hasn't moved:
   // simulate double click, assume focus change due to first mouse-click
@@ -485,6 +489,13 @@ begin
   {$endif}
 
   lIsTab := AKey = VK_TAB;
+  { Return/Space activates the focused button. Treat that as leaving keyboard
+    navigation so its focus mark disappears after activation. }
+  if (AKey = VK_RETURN) or (AKey = VK_SPACE) then
+  begin
+    CDKeyboardNavFocus := False;
+    CDSetButtonFocusMark(nil, False);
+  end;
   LCLSendKeyDownEvent(lTarget, AKey, 0, True, False);
 
   // If this is a interface control, send the message to the main LCL control too
@@ -528,6 +539,7 @@ begin
   // If the control didn't eat the tab, then circle around controls
   // Shift+Tab circles in the opposite direction
   lIsTab := lIsTab and (AKey = VK_TAB);
+  if lIsTab then CDKeyboardNavFocus := True;  // focus ring for keyboard navigation only
   if (lTarget.Parent <> nil) and lIsTab then
   begin
     lTabDirForward := LCLIntf.GetKeyState(VK_SHIFT) = 0;

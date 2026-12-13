@@ -25,10 +25,17 @@ function DRPinyinPrefix(const S: string; out Consumed: Integer;
 { Exact syllable lookup; Chars is empty when the syllable is unknown. }
 function DRPinyinLookup(const S: string): string;
 
+{ Every syllable starting with S, interleaved by character position so that
+  the first round offers one character from each matching syllable.  This is
+  what fills the candidate strip when S itself is not a syllable: typing "f"
+  offers 发(fa) 反(fan) 方(fang) 非(fei) 分(fen) ... instead of "无此拼音".
+  Shorter syllables come first because the table is sorted alphabetically. }
+function DRPinyinPrefixChars(const S: string; AMax: Integer): string;
+
 implementation
 
 uses
-  SysUtils;
+  SysUtils, LazUTF8;
 
 const
   SyllableCount = 413;
@@ -900,6 +907,49 @@ begin
       Exit(True);
     end;
     Dec(N);
+  end;
+end;
+
+function DRPinyinPrefixChars(const S: string; AMax: Integer): string;
+var
+  I, R, N: Integer;
+  Ch: string;
+begin
+  Result := '';
+  if (S = '') or (AMax <= 0) then Exit;
+  { The syllable table is sorted alphabetically, so "fa" is visited before
+    "fan" before "fang".  Walk character position R from 1 upward: round 1
+    yields the leading (most frequent) character of every matching syllable,
+    round 2 the second character, and so on.  That way a bare "f" fills the
+    nine slots with fa/fan/fang/fei/fen/feng/fo/fou/fu rather than exhausting
+    the buffer on one syllable's homophones. }
+  R := 1;
+  { AMax counts characters, not UTF-8 bytes: a Chinese glyph is three bytes. }
+  while UTF8Length(Result) < AMax do
+  begin
+    N := 0;
+    for I := 0 to SyllableCount - 1 do
+    begin
+      if Copy(Syllables[I], 1, Length(S)) <> S then Continue;
+      Ch := Groups[I];
+      { Groups are UTF-8 strings of Chinese characters. }
+      if R <= UTF8Length(Ch) then
+      begin
+        Ch := UTF8Copy(Ch, R, 1);
+        { Keep characters unique in the strip; the exact-syllable lookup may
+          already have put the same glyph higher up. }
+        if UTF8Pos(Ch, Result) = 0 then
+        begin
+          Result := Result + Ch;
+          Inc(N);
+        end;
+        if UTF8Length(Result) >= AMax then Break;
+      end;
+    end;
+    { Nothing new at this round: every matching group is exhausted. }
+    if N = 0 then Break;
+    Inc(R);
+    if R > 24 then Break;
   end;
 end;
 

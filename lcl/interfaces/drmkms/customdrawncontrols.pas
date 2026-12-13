@@ -4978,11 +4978,22 @@ var
   i, StartCol, Col, Row, MaxDay, DayNum, ColDow: Integer;
   S: string;
   IsSel, IsToday, OtherMonth: Boolean;
+  CalText, CalDisabled, CalBg, CalHeader, CalHeadText, CalSelBg, CalSelText: TColor;
 begin
+  { Resolve system colours through the live palette. Writing clWindowText or
+    clBtnFace straight to TCanvas stores a FPColor fixed at creation time,
+    so the calendar kept light chrome and black captions on dark palettes. }
+  CalText := ColorToRGB(clWindowText);
+  CalDisabled := ColorToRGB(clGrayText);
+  CalBg := ColorToRGB(clWindow);
+  CalHeader := ColorToRGB(clBtnFace);
+  CalHeadText := ColorToRGB(clBtnText);
+  CalSelBg := ColorToRGB(clHighlight);
+  CalSelText := ColorToRGB(clHighlightText);
   C := Canvas;
   C.Font.Assign(Font);
   C.Brush.Style := bsSolid;
-  C.Brush.Color := clWindow;
+  C.Brush.Color := CalBg;
   C.FillRect(ClientRect);
 
   { frame }
@@ -4995,19 +5006,19 @@ begin
 
   { title strip }
   R := HeaderRect;
-  C.Brush.Color := clBtnFace;
+  C.Brush.Color := CalHeader;
   C.FillRect(R);
   AR := Rect(R.Left + 2, R.Top + 2, R.Left + 20, R.Bottom - 2);
   DrawTriangle(C, AR, True);
   AR := Rect(R.Right - 20, R.Top + 2, R.Right - 2, R.Bottom - 2);
   DrawTriangle(C, AR, False);
   S := Format('%d 年 %d 月', [Y, M]);
-  C.Font.Color := clBtnText;
+  C.Font.Color := CalHeadText;
   DrawTextClipped(C, Rect(R.Left + 22, R.Top, R.Right - 22, R.Bottom), S, taCenter);
 
   { weekday headings }
   R := WeekRowRect;
-  C.Brush.Color := $00F0F0F0;
+  C.Brush.Color := CalHeader;
   C.FillRect(R);
   for i := 0 to 6 do
   begin
@@ -5015,7 +5026,7 @@ begin
     CR := CellRect(i, 0);
     CR.Top := R.Top;
     CR.Bottom := R.Bottom;
-    C.Font.Color := IfThen((ColDow = 0) or (ColDow = 6), $000000C0, clWindowText);
+    C.Font.Color := IfThen((ColDow = 0) or (ColDow = 6), $000000C0, CalText);
     DrawTextClipped(C, CR, ShortDays[ColDow], taCenter);
   end;
 
@@ -5038,20 +5049,20 @@ begin
 
     if IsSel then
     begin
-      C.Brush.Color := clHighlight;
+      C.Brush.Color := CalSelBg;
       C.FillRect(CR);
-      C.Font.Color := clHighlightText;
+      C.Font.Color := CalSelText;
     end
     else
     begin
-      C.Brush.Color := clWindow;
+      C.Brush.Color := CalBg;
       C.FillRect(CR);
       if OtherMonth then
         C.Font.Color := $00A0A0A0
       else if (Col = 5) or (Col = 6) then
         C.Font.Color := $000000C0
       else
-        C.Font.Color := clWindowText;
+        C.Font.Color := CalText;
     end;
 
     if IsToday and not IsSel then

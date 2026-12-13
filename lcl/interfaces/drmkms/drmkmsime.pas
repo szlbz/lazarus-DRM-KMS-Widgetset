@@ -181,28 +181,33 @@ begin
   end;
 end;
 
-{ Append everything the wubi tables know about APreedit: whole words that
-  carry exactly this code, then the characters whose code starts with it. }
+{ Append everything the wubi tables know about APreedit: the characters
+  whose code starts with it, then words whose code starts with it.  The word
+  lookup is a prefix match for every code length, not just a full four-letter
+  code: an incomplete "klw" must offer 别人/中国人/跨国公司/... rather than
+  "(无此五笔码)".  The external 五笔外挂输入法 does the same thing with
+  Copy(code, 1, Length(typed)).  Single characters lead so a valid short code
+  still types its character with Space; the words follow and take the
+  numbered slots the user asked to reserve for phrases. }
 procedure DRIMEAddWubiPart(const APreedit: string);
 var
   Chars: string;
 begin
-  if Length(APreedit) = CD_WUBI_MAXCODE then
-  begin
-    FPhraseBuf.Clear;
-    if DRPhraseByWubi(APreedit, FPhraseBuf, DRIME_PAGE_SIZE) then
-      DRIMEAddWords(FPhraseBuf, Length(APreedit));
-  end;
   if DRWubiPrefix(APreedit, Chars, 60) then
     DRIMEAddCandidates(Chars, Length(APreedit));
+  FPhraseBuf.Clear;
+  if DRPhraseByWubiPrefix(APreedit, FPhraseBuf, DRIME_PAGE_SIZE) then
+    DRIMEAddWords(FPhraseBuf, Length(APreedit));
 end;
 
 { The pinyin side: a word that is spelled exactly like this, then the
-  characters of the syllable the string starts with.  Returns the number of
-  letters that syllable takes (0 when the string starts with no syllable). }
+  characters of the syllable the string starts with, then - so a bare prefix
+  is never shown as "无此拼音" - one character from every other syllable
+  that begins with the typed letters.  Returns the number of letters the
+  exact syllable takes (0 when the string starts with no complete syllable). }
 function DRIMEAddPinyinPart(const APreedit: string): Integer;
 var
-  Chars: string;
+  Chars, PrefixChars: string;
 begin
   FPhraseBuf.Clear;
   if DRPhraseByPinyin(APreedit, FPhraseBuf, DRIME_PAGE_SIZE) then
@@ -212,6 +217,13 @@ begin
     DRIMEAddCandidates(Chars, Result)
   else
     Result := 0;
+  { Prefix matching: "f" offers fa/fan/fang/fei/fen/... leading characters
+    instead of an empty strip.  Each such candidate consumes the whole
+    preedit, because the user did type all of those letters. }
+  PrefixChars := DRPinyinPrefixChars(APreedit,
+    DRIME_PAGE_SIZE - DRIMECandidates.Count);
+  if PrefixChars <> '' then
+    DRIMEAddCandidates(PrefixChars, Length(APreedit));
 end;
 
 { Recompute syllable + candidates from DRIMEPreedit. }

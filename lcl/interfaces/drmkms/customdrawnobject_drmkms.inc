@@ -1717,6 +1717,8 @@ var
   TitleColor: TFPColor;
   CapL, CapT, CapR, CapB: LongInt;
   WinBottom, ClientTop: LongInt;
+  lFocusPos: TPoint;
+  lFX, lFY, lFR, lFB: LongInt;
 begin
   if (WI = nil) or (WI.LCLForm = nil) or (ScreenImage = nil) then Exit;
 
@@ -1870,6 +1872,24 @@ begin
             PByte(PtrUInt(ScreenImage.GetDataLineStart(ClientTop + Y)) +
               PtrUInt(DstX) * 4)^,
             W * 4);
+  end;
+
+  { Keyboard (Tab) focus ring for a standard LCL button. Such buttons paint
+    themselves, so neither the customdrawn drawer nor RenderWinControl sees
+    them; draw the ring straight onto the composited screen image instead.
+    Only CDFocusedButton (set by Tab navigation) qualifies -- a pointer click
+    or Return/Space clears it, so the ring never lingers after a click. }
+  if CDKeyboardNavFocus and (CDFocusedButton <> nil) and
+     (GetParentForm(CDFocusedButton) = WI.LCLForm) and
+     CDFocusedButton.Visible and CDFocusedButton.Enabled then
+  begin
+    lFocusPos := FindControlPositionRelativeToTheForm(CDFocusedButton);
+    lFX := WI.Left + lFocusPos.X;
+    lFY := ClientTop + lFocusPos.Y;
+    lFR := lFX + CDFocusedButton.Width;   { DRImageFrameRect uses half-open bounds }
+    lFB := lFY + CDFocusedButton.Height;
+    { 2px accent orange ring, drawn straight into the composited frame. }
+    DRImageFrameRect(ScreenImage, lFX, lFY, lFR, lFB, 2, 255, 132, 10);
   end;
 
   { One-pixel frame around the whole window -- caption strip included -- in
