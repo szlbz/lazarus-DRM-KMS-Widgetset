@@ -97,3 +97,12 @@ echo liaobo | sudo -S systemctl start gdm3
 <img width="1789" height="1372" alt="6578D789BAEB8F1A7E6F8BBB47E5A363 拷贝" src="https://github.com/user-attachments/assets/ed33cb21-b70f-4cb7-aa5c-2ca09f030234" />
 <img width="1080" height="675" alt="81308f267e74b3366efa2c3d9d7b5066" src="https://github.com/user-attachments/assets/a68ea20b-f0cc-4df2-ae37-b7e3e128edbd" />
 <img width="1280" height="800" alt="image" src="https://github.com/user-attachments/assets/f32301d3-2103-4975-b686-846c80995020" />
+<img width="1280" height="800" alt="image" src="https://github.com/user-attachments/assets/73ef910d-f4f5-4754-a028-12897f080b1c" />
+<img width="1867" height="1204" alt="QQ_2026-12-13_09-19-54" src="https://github.com/user-attachments/assets/f7f0ebd3-ab6c-4485-a320-beacebe5f808" />
+<img width="1875" height="1204" alt="QQ_2026-12-13_09-20-40" src="https://github.com/user-attachments/assets/cbac3711-2997-4f48-8307-f3363b9520ac" />
+<img width="1875" height="1212" alt="QQ_2026-12-13_09-21-11" src="https://github.com/user-attachments/assets/663d1bff-9374-4400-8475-c72219c4dda4" />
+<img width="1870" height="1208" alt="QQ_2026-12-13_09-21-48" src="https://github.com/user-attachments/assets/e7dcb411-afc7-4dec-9504-025fa72f934b" />
+<img width="1871" height="1210" alt="QQ_2026-12-13_09-22-25" src="https://github.com/user-attachments/assets/cf320870-c959-4f4a-9677-707dd63dd1a9" />
+<img width="1874" height="1215" alt="QQ_2026-12-13_09-22-49" src="https://github.com/user-attachments/assets/babdfb49-2db1-418f-976c-ce32465daeab" />
+<img width="441" height="299" alt="QQ_2026-12-13_09-24-08" src="https://github.com/user-attachments/assets/6b5f9eb6-1a0b-4520-ac12-1c5299fae566" />
+
