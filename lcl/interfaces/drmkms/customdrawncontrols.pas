@@ -2053,7 +2053,7 @@ procedure TCDEdit.DoManageVisibleTextStart;
 var
   lVisibleText, lLineText: String;
   lVisibleTextCharCount: Integer;
-  lAvailableWidth, lMaxStartY, lVisibleLines: Integer;
+  lAvailableWidth, lMaxStartY, lVisibleLines, lMaxStartX: Integer;
   i, lAcc: Integer;
 begin
   // Moved to the left and we need to adjust the text start
@@ -2071,6 +2071,12 @@ begin
     full Width let the caret scroll into the strip hidden under the bar. }
   if FEditState.VertBarVisible then
     Dec(lAvailableWidth, CD_SCROLLBAR_WIDTH);
+  { The enclosing drawer can reserve room inside this control -- DrawComboBox
+    sets RightTextMargin to the drop-down button width before painting the
+    edit. DrawEdit now honours it, so the caret must too, otherwise the
+    visible-window calculation keeps one button-width more text "visible"
+    than is actually drawn and the caret scrolls under the button. }
+  Dec(lAvailableWidth, FEditState.RightTextMargin);
   if lAvailableWidth < 1 then lAvailableWidth := 1;
   { Measure glyph by glyph. Canvas.TextFitInfo goes through the widgetset's
     GetTextExtentExPoint, which for this backend returns a useless count (see
@@ -2087,9 +2093,17 @@ begin
   end;
   if lVisibleTextCharCount < 1 then lVisibleTextCharCount := 1;
   FEditState.VisibleTextStart.X := Max(FEditState.CaretPos.X-lVisibleTextCharCount+1, FEditState.VisibleTextStart.X);
-  if FEditState.MaxVisibleTextStartX > 0 then
-    FEditState.VisibleTextStart.X := Min(FEditState.VisibleTextStart.X,
-                                        FEditState.MaxVisibleTextStartX);
+  { Cap the left edge from the CURRENT line, not from MaxVisibleTextStartX:
+    that field is published by DrawEdit and therefore still describes the
+    text as it was at the previous paint. Typing one character then scrolled
+    the window one character too few, so the fresh glyph stayed clipped
+    outside the text area and only appeared after the next key press (the
+    "last character shows up late" bug in Edit and in the grid's in-place
+    editor). Same formula as DrawEdit uses, so both agree. }
+  lMaxStartX := UTF8Length(lLineText) - lVisibleTextCharCount + 1;
+  if lMaxStartX < 1 then lMaxStartX := 1;
+  if FEditState.VisibleTextStart.X > lMaxStartX then
+    FEditState.VisibleTextStart.X := lMaxStartX;
   if FEditState.VisibleTextStart.X < 1 then
     FEditState.VisibleTextStart.X := 1;
 
@@ -5725,9 +5739,12 @@ begin
   else
     ACanvas.Font.Assign(Font);
 
-  { background }
+  { background: the control's own Color (clWindow by default) }
   ACanvas.Brush.Style := bsSolid;
-  ACanvas.Brush.Color := clWindow;
+  if (FLCL <> nil) and (FLCL.Color <> clNone) then
+    ACanvas.Brush.Color := FLCL.Color
+  else
+    ACanvas.Brush.Color := clWindow;
   ACanvas.FillRect(ClientRect);
 
   { sunken frame }
@@ -5838,6 +5855,7 @@ var
   S: string;
   ImgIdx: Integer;
   Box: TRect;
+  RowBg, RowFg, SelBg, SelFg: TColor;
 begin
   if (AIndex < 0) or (AIndex >= ItemCount) then Exit;
 
@@ -5861,18 +5879,37 @@ begin
       Sel := True;
     Checked := It.Checked and FLCL.Checkboxes;
 
+    { The control owns the row colours: Color for the background and
+      Font.Color for the text.  Only the selection band comes from the
+      palette, exactly like the other list controls of this backend
+      (highlight when focused, grey band when not). }
+    RowBg := clWindow;
+    RowFg := clWindowText;
+    if FLCL <> nil then
+    begin
+      if FLCL.Color <> clNone then RowBg := FLCL.Color;
+      RowFg := FLCL.Font.Color;
+    end;
+    SelBg := clHighlight;
+    SelFg := clHighlightText;
+    if (FLCL <> nil) and (not FLCL.Focused) then
+    begin
+      SelBg := $00C0C0C0;
+      SelFg := RowFg;
+    end;
+
     { highlight }
     if Sel then
     begin
-      ACanvas.Brush.Color := clHighlight;
+      ACanvas.Brush.Color := SelBg;
       ACanvas.FillRect(ARect);
-      ACanvas.Font.Color := clHighlightText;
+      ACanvas.Font.Color := SelFg;
     end
     else
     begin
-      ACanvas.Brush.Color := clWindow;
+      ACanvas.Brush.Color := RowBg;
       ACanvas.FillRect(ARect);
-      ACanvas.Font.Color := clWindowText;
+      ACanvas.Font.Color := RowFg;
     end;
     ACanvas.Brush.Style := bsSolid;
 
@@ -5948,7 +5985,7 @@ begin
 
     if IsFocused then
     begin
-      ACanvas.Pen.Color := IfThen(Sel, clHighlightText, clWindowText);
+      ACanvas.Pen.Color := IfThen(Sel, SelFg, RowFg);
       ACanvas.Pen.Style := psDot;
       ACanvas.Brush.Style := bsClear;
       ACanvas.Rectangle(ARect.Left, ARect.Top, ARect.Right, ARect.Bottom);
@@ -5990,16 +6027,29 @@ begin
 
   R := Rect(CX, CY, CX + CellW, CY + CellH);
 
-  ACanvas.Brush.Color := clWindow;
+  { Same colour rules as the report rows: control colours for the cell,
+    palette colours (or the grey unfocused band) for the selection. }
+  if (FLCL.Color <> clNone) then
+    ACanvas.Brush.Color := FLCL.Color
+  else
+    ACanvas.Brush.Color := clWindow;
   ACanvas.FillRect(R);
   if It.Selected then
   begin
-    ACanvas.Brush.Color := clHighlight;
+    if FLCL.Focused then
+    begin
+      ACanvas.Brush.Color := clHighlight;
+      ACanvas.Font.Color := clHighlightText;
+    end
+    else
+    begin
+      ACanvas.Brush.Color := $00C0C0C0;
+      ACanvas.Font.Color := FLCL.Font.Color;
+    end;
     ACanvas.FillRect(R);
-    ACanvas.Font.Color := clHighlightText;
   end
   else
-    ACanvas.Font.Color := clWindowText;
+    ACanvas.Font.Color := FLCL.Font.Color;
 
   if (Img <> nil) and (It.ImageIndex >= 0) then
   begin

@@ -1129,6 +1129,17 @@ begin
     lCaretPixelPos := lCaretPixelPos
       + ADest.TextWidth(Copy(AStateEx.PreeditText, 1, lPreeditOffset));
   end;
+  { Keep the caret inside the text area. A long pre-edit run inside a narrow
+    field (or a combo, where the button eats the right edge) pushed it onto
+    the right spacing, the frame or the button. TextAreaW is published by
+    DrawEdit before it calls us; 0 means "not laid out yet" -- leave as is. }
+  if (AStateEx.TextAreaW > 0)
+     and (lCaretPixelPos > GetMeasures(TCDEDIT_LEFT_TEXT_SPACING)
+                              + AStateEx.LeftTextMargin
+                              + AStateEx.TextAreaW) then
+    lCaretPixelPos := GetMeasures(TCDEDIT_LEFT_TEXT_SPACING)
+                      + AStateEx.LeftTextMargin
+                      + AStateEx.TextAreaW;
   ADest.Pen.Color := clBlack;
   ADest.Pen.Style := psSolid;
   ADest.Line(lCaretPixelPos, lLineTop, lCaretPixelPos, lLineTop+lCaptionHeight);
@@ -1157,6 +1168,31 @@ var
   lMaxLineW, lLongestChars, lLineW: Integer;
   lLongestLine: string;
   lSbH, lTrackW: Integer;
+  lDrawCount, lFitCount, lFitW: Integer;
+  lRemainingW: Integer;
+
+  { Glyphs of a run that fit into AMaxWidth, measured one at a time from
+    AStartChar of lControlText. The plain-text branch below has this loop
+    inline; the selection branch used to hand whole runs to TextOut and
+    relied on the canvas clip, which is the *control* rectangle, not the text
+    area. With text selected in a long line the run right of the selection
+    therefore painted over the right text spacing and onto the frame. One
+    helper keeps the three runs (before / inside / after the selection) on
+    the same bound the caret, the scrollbar and the plain-text branch use. }
+  function FitCharsFrom(AStartChar, ACount, AMaxWidth: Integer): Integer;
+  var
+    lW: Integer;
+  begin
+    Result := 0;
+    lW := 0;
+    while Result < ACount do
+    begin
+      lW := lW + ADest.TextWidth(UTF8Copy(lControlText, AStartChar + Result, 1));
+      if lW > AMaxWidth then Break;
+      Inc(Result);
+    end;
+  end;
+
 begin
   // Background
   DrawEditBackground(ADest, Point(0, 0), ASize, AState, AStateEx);
@@ -1188,8 +1224,14 @@ begin
   lNeedV := AStateEx.Multiline and (AStateEx.Lines.Count > 0);
 
   // Text area width, vertical bar carved out first.
+  { RightTextMargin is what an enclosing drawer reserved inside this control
+    -- DrawComboBox sets it to the width of the drop-down button before
+    calling DrawEdit. It used to be ignored here, so an editable combo with
+    long text painted its tail underneath the button (the button is drawn
+    last and simply covered the glyphs). }
   lTextAreaW := ASize.cx - lTextLeftSpacing
-                - GetMeasures(TCDEDIT_RIGHT_TEXT_SPACING) - 1;
+                - GetMeasures(TCDEDIT_RIGHT_TEXT_SPACING) - 1
+                - AStateEx.RightTextMargin;
   if lNeedV then Dec(lTextAreaW, lSbW);
   if lTextAreaW < 1 then lTextAreaW := 1;
 
@@ -1325,7 +1367,28 @@ begin
     // ToDo: Implement multi-line selection
     if (AStateEx.SelLength = 0) or (AStateEx.SelStart.Y <> AStateEx.VisibleTextStart.Y+i) then
     begin
-      lVisibleText := UTF8Copy(lControlText, AStateEx.VisibleTextStart.X, lControlTextLen);
+      { Only draw what fits between the left spacing and the right edge of
+        the text area. The old code handed the whole rest of the line to
+        TextOut and relied on the canvas clip, which is the full control
+        rectangle: with the caret in the middle of a long line the extra
+        glyphs were painted over the 3px right spacing and onto the frame,
+        so the text looked like it ran out of the field. Measuring forward
+        from VisibleTextStart.X keeps the run inside lTextAreaW, the same
+        bound the horizontal scrollbar and the caret use. }
+      lDrawCount := lControlTextLen - AStateEx.VisibleTextStart.X + 1;
+      if lDrawCount < 0 then lDrawCount := 0;
+      lFitCount := 0;
+      lFitW := 0;
+      while lFitCount < lDrawCount do
+      begin
+        lFitW := lFitW + ADest.TextWidth(UTF8Copy(lControlText,
+          AStateEx.VisibleTextStart.X + lFitCount, 1));
+        if lFitW > lTextAreaW then Break;
+        Inc(lFitCount);
+      end;
+      // Never end up with an empty field: one glyph is always shown.
+      if (lFitCount < 1) and (lDrawCount > 0) then lFitCount := 1;
+      lVisibleText := UTF8Copy(lControlText, AStateEx.VisibleTextStart.X, lFitCount);
       CDTextOutSafe(ADest,lTextLeftSpacing, lLineTop, lVisibleText);
     end
     // Text and Selection
@@ -1341,13 +1404,21 @@ begin
       if lSelLength < 0 then lSelLength := lSelLength * -1;
 
       // Text left of the selection
-      lVisibleText := UTF8Copy(lControlText, AStateEx.VisibleTextStart.X, lSelLeftPos-AStateEx.VisibleTextStart.X+1);
+      lDrawCount := lSelLeftPos - AStateEx.VisibleTextStart.X + 1;
+      if lDrawCount < 0 then lDrawCount := 0;
+      lFitCount := FitCharsFrom(AStateEx.VisibleTextStart.X, lDrawCount, lTextAreaW);
+      if (lFitCount < 1) and (lDrawCount > 0) then lFitCount := 1;
+      lVisibleText := UTF8Copy(lControlText, AStateEx.VisibleTextStart.X, lFitCount);
       CDTextOutSafe(ADest,lTextLeftSpacing, lLineTop, lVisibleText);
       lSelLeftPixelPos := ADest.TextWidth(lVisibleText)+lTextLeftSpacing;
 
-      // The selection background
-      lVisibleText := UTF8Copy(lControlText, lSelLeftPos+1, lSelLength);
+      // The selection background, clipped to what is left in the text area
+      lRemainingW := lTextAreaW - (lSelLeftPixelPos - lTextLeftSpacing);
+      if lRemainingW < 0 then lRemainingW := 0;
+      lFitCount := FitCharsFrom(lSelLeftPos+1, lSelLength, lRemainingW);
+      lVisibleText := UTF8Copy(lControlText, lSelLeftPos+1, lFitCount);
       lTextWidth := ADest.TextWidth(lVisibleText);
+      if lTextWidth > lRemainingW then lTextWidth := lRemainingW;
       ADest.Brush.Color := WIN2000_SELECTION_BACKGROUND;
       ADest.Brush.Style := bsSolid;
       ADest.Rectangle(Bounds(lSelLeftPixelPos, lLineTop, lTextWidth, lLineHeight));
@@ -1361,7 +1432,12 @@ begin
       // Text right of the selection
       ADest.Brush.Color := clWhite;
       ADest.Font.Color := lTextColor;
-      lVisibleText := UTF8Copy(lControlText, lSelLeftPos+lSelLength+1, lControlTextLen);
+      lRemainingW := lTextAreaW - (lSelLeftPixelPos - lTextLeftSpacing);
+      if lRemainingW < 0 then lRemainingW := 0;
+      lDrawCount := lControlTextLen - (lSelLeftPos + lSelLength);
+      if lDrawCount < 0 then lDrawCount := 0;
+      lFitCount := FitCharsFrom(lSelLeftPos+lSelLength+1, lDrawCount, lRemainingW);
+      lVisibleText := UTF8Copy(lControlText, lSelLeftPos+lSelLength+1, lFitCount);
       CDTextOutSafe(ADest,lSelLeftPixelPos, lLineTop, lVisibleText);
     end;
   end;
@@ -1384,7 +1460,13 @@ begin
       lVisibleText := VisibleText(lVisibleText, AStateEx.PasswordChar);
       lSelLeftPixelPos := ADest.TextWidth(lVisibleText) + lTextLeftSpacing
                           + AStateEx.LeftTextMargin;
+      { Stop the pre-edit underline at the text area edge: a long pinyin run
+        in a narrow field used to draw it across the right spacing and over
+        the frame, exactly like the plain text did before it was clipped. }
+      lRemainingW := lTextAreaW - (lSelLeftPixelPos - lTextLeftSpacing);
+      if lRemainingW < 0 then lRemainingW := 0;
       lTextWidth := ADest.TextWidth(AStateEx.PreeditText);
+      if lTextWidth > lRemainingW then lTextWidth := lRemainingW;
       ADest.Pen.Color := lTextColor;
       ADest.Pen.Style := psSolid;
       ADest.Line(lSelLeftPixelPos,
