@@ -22,6 +22,107 @@
 
 //##apiwiz##sps##   // Do not remove, no wizard declaration before this line
 
+{ TextRect 的目标矩形。
+
+  TCanvas.TextRect 最终调用 DrawText，基类实现靠 IntersectClipRect 建立裁剪；
+  本后端的 IntersectClipRect -> ExtSelectClipRGN 是空实现，而且字形是 FreeType
+  直接写进 IntfImage 的，画布裁剪对它根本不生效。于是 TStringGrid 里比列还宽
+  的单元格内容会画到相邻单元格和控件右侧的空白上。
+
+  DrawText 是唯一同时知道"目标矩形"和"要画的字符串"的入口，所以在这里把矩形
+  记下来，由 ExtTextOut（每一行最终都走它）把字符串截到右边界。嵌套调用时保存
+  外层状态。 }
+const
+  { 逐字截断时容忍的亚像素溢出，见 ExtTextOut 里的说明。 }
+  CDTextClipSlack = 1.5;
+
+var
+  CDTextClipDC: HDC = 0;
+  CDTextClipRect: TRect;
+  CDTextClipActive: Boolean = False;
+
+{ 画布裁剪矩形栈。
+
+  LCL 的网格（grids.pas TCustomGrid.DrawRow）在画每个单元格前会
+  Canvas.SaveHandleState + InterSectClipRect(Canvas.Handle, 单元格矩形)，
+  画完再 RestoreHandleState —— 它把"单元格边界"交给画布的裁剪区，而不是交给
+  TextRect 的 ARect。这也解释了为什么 TCanvas.TextRect 在有裁剪时可以放心
+  加 DT_NOCLIP：真正的边界在画布上。
+
+  本后端的 ExtSelectClipRGN 是空实现（上游注释说打开它会弄坏 TStringGrid），
+  所以这层边界整条丢失：单元格里比列宽长的文字会画到相邻单元格上，
+  TextRect 收到的 ARect.Right 又是 DT_CALCRECT 量出来的文字宽度，更靠不住。
+
+  这里只"记录"裁剪矩形，不去改 TLazCanvas.Clipping（那会影响填充/线条，
+  正是上游说的弄坏 grid 的原因）；文字由 ExtTextOut 按记录下来的矩形截断。
+  状态跟 SaveDC/RestoreDC 的层次同步压栈/出栈，所以嵌套绘制互不干扰。 }
+type
+  TCDClipEntry = record
+    DC: HDC;
+    Tag: Integer;       // SaveDC 返回的层次号，RestoreDC 用它回退
+    Rect: TRect;        // 逻辑坐标，与 ExtTextOut 的 X/Y 同一坐标系
+    Active: Boolean;
+  end;
+
+const
+  CDClipStackSize = 96;
+
+var
+  CDClipStack: array[0..CDClipStackSize - 1] of TCDClipEntry;
+  CDClipTop: Integer = -1;
+
+procedure CDClipPush(ADC: HDC; ATag: Integer);
+begin
+  if CDClipTop >= High(CDClipStack) then Exit;
+  Inc(CDClipTop);
+  if CDClipTop > 0 then
+  begin
+    CDClipStack[CDClipTop] := CDClipStack[CDClipTop - 1];
+    { A new DC does not inherit the previous DC's clip. }
+    if CDClipStack[CDClipTop].DC <> ADC then
+      CDClipStack[CDClipTop].Active := False;
+  end
+  else
+    CDClipStack[0].Active := False;
+  CDClipStack[CDClipTop].DC := ADC;
+  CDClipStack[CDClipTop].Tag := ATag;
+end;
+
+procedure CDClipPop(ADC: HDC; ATag: Integer);
+begin
+  while CDClipTop >= 0 do
+  begin
+    if ATag > 0 then
+    begin
+      if CDClipStack[CDClipTop].Tag < ATag then Break;
+    end
+    else if CDClipStack[CDClipTop].DC <> ADC then
+      Break;
+    Dec(CDClipTop);
+  end;
+end;
+
+{ Clip rect currently in force for ADC, or False when it has none. The topmost
+  entry of that DC wins, so an inner Save/Intersect/Restore pair is exact. }
+function CDCurrentClip(ADC: HDC; out ARect: TRect): Boolean;
+var
+  lIdx: Integer;
+begin
+  Result := False;
+  ARect := Rect(0, 0, 0, 0);
+  lIdx := CDClipTop;
+  while lIdx >= 0 do
+  begin
+    if CDClipStack[lIdx].DC = ADC then
+    begin
+      Result := CDClipStack[lIdx].Active;
+      ARect := CDClipStack[lIdx].Rect;
+      Exit;
+    end;
+    Dec(lIdx);
+  end;
+end;
+
 {------------------------------------------------------------------------------
   Function: Arc
   Params: DC: HDC; Left,Top,Right,Bottom,angle1,angle2 : Integer
@@ -1041,6 +1142,44 @@ begin
   Result := TLazRegion(RGN).GetRegionKind();}
 end;
 
+{------------------------------------------------------------------------------
+  Function: DrawText
+  Returns: the height of the drawn text
+
+  The stock implementation clips through IntersectClipRect, which does nothing
+  in this backend (ExtSelectClipRGN is a stub, see above) and would not clip
+  the FreeType glyphs anyway. Record the rectangle so ExtTextOut can truncate
+  the string at its right edge; everything else stays in TWidgetSet.DrawText.
+ ------------------------------------------------------------------------------}
+function TCDWidgetSet.DrawText(DC: HDC; Str: PChar; Count: Integer;
+  var ARect: TRect; Flags: Cardinal): Integer;
+var
+  lOldDC: HDC;
+  lOldRect: TRect;
+  lOldActive: Boolean;
+begin
+  { Nested calls are rare but possible; keep the outer rectangle. }
+  lOldDC := CDTextClipDC;
+  lOldRect := CDTextClipRect;
+  lOldActive := CDTextClipActive;
+
+  CDTextClipDC := DC;
+  CDTextClipRect := ARect;
+  { 不用 DT_NOCLIP 做开关。grids.pas 的 TCustomStringGrid.CalcCellExtent 在
+    文本不需要跨列时会把 TextStyle.Clipping 置 False，TextRect 随之加上
+    DT_NOCLIP —— 而这恰恰就是"单元格文本比列宽长"的情形。桌面后端靠画布
+    裁剪兜底，本后端没有，于是字画到 grid 外面的空白上。 }
+
+  CDTextClipActive := True;
+  try
+    Result := inherited DrawText(DC, Str, Count, ARect, Flags);
+  finally
+    CDTextClipDC := lOldDC;
+    CDTextClipRect := lOldRect;
+    CDTextClipActive := lOldActive;
+  end;
+end;
+
 {$ifndef CD_UseNativeText}
 {$IFDEF WLDIAG_TEXTSHAKE}
 { Ink weight of a rectangle of the destination image, measured before a label
@@ -1083,6 +1222,12 @@ var
   RealX, RealY: Integer;
   FreeFTFont: Boolean = false;
   lLogFont: TLogFont;
+  { 目标矩形裁剪用：截短后的行文本与它的可用宽度。 }
+  lDrawText: string;
+  lMaxTextW: Single;
+  lFullW: Single;
+  lClipRect: TRect;
+  lLimitW: Single;
   {$ifdef CD_DRMKMS}
   lAsciiFont: TFreeTypeFont;
   lCharPos: PChar;
@@ -1094,6 +1239,29 @@ var
   {$IFDEF WLDIAG_TEXTSHAKE}
   lDiagInk: LongInt;
   {$ENDIF}
+
+  { Longest prefix of S whose width stays within AMaxWidth. Advancing glyph by
+    glyph (instead of shrinking from the end) keeps this linear in the number
+    of characters, which matters for the long lines a memo can hand us. }
+  function ClipToWidth(const S: string; AMaxWidth: Single): string;
+  var
+    lIdx, lLen: Integer;
+    lW: Single;
+  begin
+    Result := '';
+    if (S = '') or (AMaxWidth <= 0) then Exit;
+    lLen := UTF8Length(S);
+    lW := 0;
+    lIdx := 1;
+    while lIdx <= lLen do
+    begin
+      lW := lW + CDWLTextWidth(ftFont, UTF8Copy(S, lIdx, 1));
+      if lW > AMaxWidth then Break;
+      Inc(lIdx);
+    end;
+    Result := UTF8Copy(S, 1, lIdx - 1);
+  end;
+
 begin
   {$ifdef VerboseCDText}
     DebugLn(Format(':>[WinAPI ExtTextOut] DC=%x Str=%s X=%d Y=%d',
@@ -1160,6 +1328,41 @@ begin
     lFontSize := Round(ftFont.Ascent);
     RealX := X + lDestCanvas.WindowOrg.X + lDestCanvas.BaseWindowOrg.X;
     RealY := Y + lDestCanvas.WindowOrg.Y + lDestCanvas.BaseWindowOrg.Y + lFontSize;
+    { 见 CDTextClipRect / CDClipStack 处的说明：TextRect -> DrawText -> TextOut
+      都会走到这里，把行文本截到"离得最近"的右边界。两个来源取较紧的那个：
+
+      * DrawText 收到的矩形（CDTextClipRect）：控件层给的可见边界，
+        例如 Label 在自己的框里画长文本；
+      * 画布裁剪矩形（CDClipStack）：LCL 在画出每个单元格前用
+        InterSectClipRect 建立的单元格边界 —— 用户要求"单元格文字不跨列"，
+        靠的就是它。
+
+      纵向由基类 DrawText 自己按 Rect.Top/Bottom 跳行，这里只补横向。
+      坐标都是逻辑坐标（RealX 才叠加 WindowOrg），X 与两者同一坐标系。 }
+    lMaxTextW := -1;
+    if CDTextClipActive and (CDTextClipDC = DC)
+       and (CDTextClipRect.Right > CDTextClipRect.Left) then
+      lMaxTextW := CDTextClipRect.Right - X;
+    if CDCurrentClip(DC, lClipRect) then
+    begin
+      lLimitW := lClipRect.Right - X;
+      if (lMaxTextW < 0) or (lLimitW < lMaxTextW) then
+        lMaxTextW := lLimitW;
+    end;
+    if lMaxTextW >= 0 then
+    begin
+      if lMaxTextW <= 0 then Exit;
+      lDrawText := StrPas(Str);
+      lFullW := CDWLTextWidth(ftFont, lDrawText);
+      { 字形 advance 是亚像素的，测量值常比整数矩形宽 0.1..0.5px（日历的
+        "12"、表格的 "TI-1001" 都卡在这个缝上）。按整数宽度逐字截断会整整
+        丢掉一个字符。留 1.5px 容差：真正放不下的文本仍然会被截，最多压到
+        边框上 1px，肉眼看不出来。 }
+      if lFullW > lMaxTextW + CDTextClipSlack then
+        lDrawText := ClipToWidth(lDrawText, lMaxTextW + CDTextClipSlack);
+      if lDrawText = '' then Exit;
+      Str := PChar(lDrawText);
+    end;
     {$ifdef CD_DRMKMS}
     { Dual-font fallback: CJK faces often keep ASCII only in a format-12
       cmap that FPC's Pascal TTF reader cannot use, so CharIndex('0') is 0
@@ -2415,6 +2618,41 @@ end;
 
 
 {------------------------------------------------------------------------------
+  Function: IntersectClipRect
+  Params: dc, Left, Top, Right, Bottom
+  Returns: region type
+
+  Only records the clip for the text layer (see CDClipStack). The canvas'
+  own Clipping is deliberately left alone: turning it on for every cell is
+  what the upstream comment warns about ("break the drawing of TStringGrid"),
+  because it also clips the fills and cell borders drawn afterwards.
+ ------------------------------------------------------------------------------}
+function TCDWidgetSet.IntersectClipRect(dc: hdc; Left, Top, Right, Bottom: Integer): Integer;
+var
+  lRect: TRect;
+begin
+  Result := NULLREGION;
+  if (dc = 0) or (CDClipTop < 0) then Exit;
+  if CDClipStack[CDClipTop].DC <> dc then Exit;
+
+  lRect := Rect(Left, Top, Right, Bottom);
+  if CDClipStack[CDClipTop].Active then
+  begin
+    lRect.Left   := Max(lRect.Left,   CDClipStack[CDClipTop].Rect.Left);
+    lRect.Top    := Max(lRect.Top,    CDClipStack[CDClipTop].Rect.Top);
+    lRect.Right  := Min(lRect.Right,  CDClipStack[CDClipTop].Rect.Right);
+    lRect.Bottom := Min(lRect.Bottom, CDClipStack[CDClipTop].Rect.Bottom);
+  end;
+  CDClipStack[CDClipTop].Rect := lRect;
+  CDClipStack[CDClipTop].Active := True;
+
+  if (lRect.Right <= lRect.Left) or (lRect.Bottom <= lRect.Top) then
+    Result := NULLREGION
+  else
+    Result := SIMPLEREGION;
+end;
+
+{------------------------------------------------------------------------------
   Function: RestoreDC: Restore a previously saved DC state
   Params:
     DC: Handle to a DeviceContext
@@ -2435,6 +2673,7 @@ begin
   else
     LazDC.RestoreState(SavedDC);
 
+  CDClipPop(DC, SavedDC);
   Result := True;
   {$ifdef VerboseQTWinAPI}
   WriteLn('Trace:< [WinAPI RestoreDC]');
@@ -2467,6 +2706,7 @@ begin
   end;
 
   Result := LazDC.SaveState()+1;
+  CDClipPush(DC, Result);
 
   {$ifdef VerboseQTWinAPI}
   WriteLn('Trace:< [WinAPI SaveDC] result=', Result);
@@ -2754,7 +2994,13 @@ begin
   if LazDC.Font <> nil then
   begin
     Result := FPColorToTColorRef(LazDC.Font.FPColor);
-    LazDC.Font.FPColor := TColorToFPColor(Color);
+    { TCanvas.CreateFont passes Font.GetColor here. When that is a system
+      colour (clWindowText, clBtnText, ...) it was converted to FPColor once
+      at font creation and stays black after a dark palette is applied.
+      Resolve it through ColorToRGB -> GetSysColor -> the live drawer
+      palette, so LCL self-painted controls (grid, tree, list, calendar,
+      message dialogs) follow the current theme. Concrete RGBs pass through. }
+    LazDC.Font.FPColor := TColorToFPColor(ColorToRGB(TColor(Color)));
   end;
 end;
 

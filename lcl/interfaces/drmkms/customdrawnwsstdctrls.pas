@@ -29,11 +29,11 @@ uses
   math,
   // LCL
   Classes, Types, StdCtrls, Controls, Forms, SysUtils, InterfaceBase, LCLType,
-  Graphics, Clipbrd, LazUTF8,
+  Graphics, Clipbrd, LazUTF8, Grids,
   customdrawncontrols, LCLProc,
   // Widgetset
   WSProc, WSStdCtrls, WSLCLClasses, CustomDrawnWsControls, customdrawnproc,
-  customdrawnprivate, customdrawndrawers;
+  WSGrids, customdrawnprivate, customdrawndrawers;
 
 { Height of the caption band at the top of a group box, including a small
   gap.  Shared with the radio/check group CreateHandle in
@@ -400,6 +400,24 @@ type
   published
   end;
 
+  { TCDWSCustomGrid }
+
+  { 网格的滚动条是 TCDScrollBars 挂在控件客户区里的 LCL 子控件（本后端没有
+    non-client 区），因此必须主动把这条厚度从客户区里扣掉：否则 LCL 认为
+    客户区还是整个控件，最后一列/最后一行正好画在滚动条底下，滚动范围也
+    少这一个厚度，拉到最右/最下都看不全。
+
+    GetDefaultClientRect 是 LCL 在 TWinControl.GetClientRect 里最先问的钩子，
+    返回 True 就不再走 LCLIntf.GetClientRect —— 那条路对本后端是非原生控件，
+    GetWindowSize 返回的是 Region 包围盒，和实际尺寸对不上，会算出离谱的
+    客户区宽度，不能用。 }
+  TCDWSCustomGrid = class(TWSCustomGrid)
+  published
+    class function GetDefaultClientRect(const AWinControl: TWinControl;
+      const aLeft, aTop, aWidth, aHeight: integer;
+      var aClientRect: TRect): boolean; override;
+  end;
+
 
 implementation
 
@@ -745,6 +763,29 @@ end;
   a TRadioGroup over this client rect, so without an inset the first item is
   drawn straight through the caption text. Report a client area that starts
   below the caption, like the GTK2 widgetset does for GtkFrame. }
+class function TCDWSCustomGrid.GetDefaultClientRect(
+  const AWinControl: TWinControl; const aLeft, aTop, aWidth, aHeight: integer;
+  var aClientRect: TRect): boolean;
+var
+  lBars: TCDScrollBars;
+  lInset: TPoint;
+begin
+  aClientRect := Rect(0, 0, aWidth, aHeight);
+  if AWinControl.HandleAllocated then
+  begin
+    lBars := FindScrollBars(AWinControl.Handle);
+    if lBars <> nil then
+    begin
+      lInset := lBars.ClientInset;
+      if lInset.X > 0 then
+        aClientRect.Right := Max(aClientRect.Left, aClientRect.Right - lInset.X);
+      if lInset.Y > 0 then
+        aClientRect.Bottom := Max(aClientRect.Top, aClientRect.Bottom - lInset.Y);
+    end;
+  end;
+  Result := True;
+end;
+
 class function TCDWSCustomGroupBox.GetDefaultClientRect(
   const AWinControl: TWinControl; const aLeft, aTop, aWidth, aHeight: integer;
   var aClientRect: TRect): boolean;

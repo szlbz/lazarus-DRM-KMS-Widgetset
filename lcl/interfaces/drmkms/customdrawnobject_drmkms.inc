@@ -637,7 +637,16 @@ begin
   Target := FindControlWhichReceivedEvent(WI.LCLForm, WI.Children, LX, LY);
   if Target = nil then Target := WI.LCLForm;
   P := FormPosToControlPos(Target, LX, LY);
-  if DRSendWheelMsg(Target, P.X, P.Y, Delta, Horizontal) then Exit;
+  if DRSendWheelMsg(Target, P.X, P.Y, Delta, Horizontal) then
+  begin
+    WriteLn(StdErr, '[WHEEL] consumed target=', Target.ClassName,
+      ' at=', X, ',', Y, ' delta=', Delta);
+    Flush(StdErr);
+    Exit;
+  end;
+  WriteLn(StdErr, '[WHEEL] unconsumed target=', Target.ClassName,
+    ' at=', X, ',', Y, ' delta=', Delta);
+  Flush(StdErr);
 
   { Nothing consumed it.  TControl.WMMouseWheel calls `inherited` when
     DoMouseWheel returns False and the chain stops at TWinControl: the LCL
@@ -647,10 +656,22 @@ begin
     over its hosted scrollbar, which has no wheel handling either) would be
     dropped.  Walk up to the nearest scrolling container and move its bar. }
   C := Target;
-  while (C <> nil) and (not (C is TScrollingWinControl)) do
+  { Stop at the top-level form, never scroll it. TForm inherits
+    TScrollingWinControl, so without this guard a wheel over any control that
+    does not consume it (a panel, the tab row, a hosted grid scrollbar) walks
+    up to the form and moves its VertScrollBar. CustomDrawn has no native
+    viewport: LCL honours that Position by TranslateScroll + partial repaint,
+    which shifts the whole client area, pushes the tab row off-screen and
+    leaves status-bar lines stacked -- exactly the reported symptom. Native
+    widgetsets never scroll the form itself for a wheel. }
+  while (C <> nil) and (not (C is TScrollingWinControl)) and
+        (not (C is TCustomForm)) do
     C := C.Parent;
-  if C = nil then Exit;
+  if (C = nil) or (C is TCustomForm) then Exit;
   Scrolled := TScrollingWinControl(C);
+  WriteLn(StdErr, '[WHEEL] fallback scroll container=', Scrolled.ClassName,
+    ' pos=', Scrolled.VertScrollBar.Position, ' range=', Scrolled.VertScrollBar.Range);
+  Flush(StdErr);
   Step := Mouse.WheelScrollLines;
   if Step <= 0 then Step := 3;
   Step := Step * 16;  { ~WheelScrollLines text lines per notch at 96 dpi }
@@ -1957,7 +1978,8 @@ end;
 
 procedure TCDWidgetSet.DRSendUTF8(WI: TDRMWindowInfo; const S: string);
 var
-  Target, LCLTarget: TWinControl;
+  Target, LCLTarget, IntfTarget: TWinControl;
+  CDWin: TCDWinControl;
   Key: string;
   Ch: TUTF8Char;
   I, N: Integer;
@@ -1971,7 +1993,30 @@ begin
   Target := WI.GetFocusedControl;
   if Target = nil then Target := WI.LCLForm;
   LCLTarget := nil;
-  if IsIntfControl(Target) then LCLTarget := Target.Parent;
+  IntfTarget := nil;
+  if IsIntfControl(Target) then
+  begin
+    IntfTarget := Target;
+    LCLTarget := Target.Parent;
+  end
+  else
+  begin
+    { The grid's in-place editor is a plain LCL TCustomEdit (TStringCellEditor)
+      that the grid focuses from the LCL side, so FocusedIntfControl is never
+      set and GetFocusedControl hands back the wrapper. Its text lives in the
+      injected TCDIntfEdit hanging off the handle: deliver there, otherwise
+      IntfUTF8KeyPress only fires OnUTF8KeyPress and the committed word never
+      reaches the control -- in a cell it looked like the IME dropped the word,
+      and the caret stayed where it was because no text was inserted. }
+    LCLTarget := Target;
+    if (Target is TCustomEdit) and Target.HandleAllocated then
+    begin
+      CDWin := TCDWinControl(Target.Handle);
+      if CDWin <> nil then
+        IntfTarget := CDWin.CDControl;
+    end;
+  end;
+  if IntfTarget = nil then IntfTarget := Target;
   { IntfUTF8KeyPress takes a var TUTF8Char, which LCL declares as String[7].
     A whole committed word (e.g. 中国人 = 9 bytes) is truncated to 7 bytes on
     that assignment, so only the first two characters survived. Deliver one
@@ -1985,8 +2030,8 @@ begin
     else if Byte(Key[I]) < $F0 then N := 3
     else N := 4;
     Ch := Copy(Key, I, N);
-    Target.IntfUTF8KeyPress(Ch, 1, False);
-    if LCLTarget <> nil then
+    IntfTarget.IntfUTF8KeyPress(Ch, 1, False);
+    if (LCLTarget <> nil) and (LCLTarget <> IntfTarget) then
       LCLTarget.IntfUTF8KeyPress(Ch, 1, False);
     Inc(I, N);
   end;

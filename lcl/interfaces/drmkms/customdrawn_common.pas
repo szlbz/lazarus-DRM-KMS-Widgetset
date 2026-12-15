@@ -88,6 +88,12 @@ type
     // TCDCheckListBox
     procedure DrawCheckListBox(ADest: TCanvas; ASize: TSize;
       AState: TCDControlState; AStateEx: TCDCheckListBoxStateEx); override;
+    { One checkbox cell of the CheckListBox. Virtual because the flat
+      drawer fills a checked box with the accent colour before drawing its
+      white tick; the common base keeps the classic white box + dark tick. }
+    procedure DrawCheckListBoxSquare(ADest: TCanvas; const ASquare: TRect;
+      AState: TCDControlState; AItemState: TCheckBoxState;
+      AEnabled: Boolean); virtual;
     // TCDScrollBar
     procedure DrawScrollBar(ADest: TCanvas; ASize: TSize;
       AState: TCDControlState; AStateEx: TCDPositionedCStateEx); override;
@@ -1784,6 +1790,33 @@ var
   lPos: TPoint;
   lSize: TSize;
   lArrowState: TCDControlState;
+
+  { Same centring as TCDDrawerFlat.DrawScrollBar: a fixed +5,+5 offset
+    does not centre a 7px glyph inside the 17px arrow button. }
+  function ArrowOrigin(const AButton: TRect;
+    ADir: TCDControlState; AArrowSize: Integer): TPoint;
+  var
+    lHalf, lSpanX, lSpanY: Integer;
+  begin
+    lHalf := AArrowSize div 2;
+    if (csfLeftArrow in ADir) or (csfRightArrow in ADir) then
+    begin
+      lSpanX := lHalf + 1;
+      lSpanY := AArrowSize;
+    end
+    else
+    begin
+      lSpanX := AArrowSize;
+      lSpanY := lHalf + 1;
+    end;
+    Result.X := AButton.Left +
+      (AButton.Right - AButton.Left - lSpanX) div 2;
+    Result.Y := AButton.Top +
+      (AButton.Bottom - AButton.Top - lSpanY) div 2;
+    if csfRightArrow in ADir then Dec(Result.X);
+    if csfDownArrow in ADir then Dec(Result.Y);
+  end;
+
 begin
   // Background
   ADest.Brush.Color := WIN2000_SCROLLBAR_BACKGROUND;
@@ -1814,8 +1847,13 @@ begin
   end;
 
   if csfHorizontal in AState then
-    DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfLeftArrow]+lArrowState)
-  else DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfUpArrow]+lArrowState);
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfLeftArrow] + lArrowState, 7),
+      [csfLeftArrow] + lArrowState)
+  else
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfUpArrow] + lArrowState, 7),
+      [csfUpArrow] + lArrowState);
 
   // Right/Bottom button
   if csfHorizontal in AState then
@@ -1837,8 +1875,13 @@ begin
   end;
 
   if csfHorizontal in AState then
-    DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfRightArrow] + lArrowState)
-  else DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfDownArrow] + lArrowState);
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfRightArrow] + lArrowState, 7),
+      [csfRightArrow] + lArrowState)
+  else
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfDownArrow] + lArrowState, 7),
+      [csfDownArrow] + lArrowState);
 
   // The slider
   lPos := Point(0, 0);
@@ -2265,6 +2308,23 @@ begin
   end;
 end;
 
+procedure TCDDrawerCommon.DrawCheckListBoxSquare(ADest: TCanvas;
+  const ASquare: TRect; AState: TCDControlState; AItemState: TCheckBoxState;
+  AEnabled: Boolean);
+begin
+  ADest.Brush.Style := bsSolid;
+  ADest.Pen.Style   := psClear;
+  if AItemState = cbGrayed then ADest.Brush.Color := WIN2000_LIGHTGRAY_BACKGROUND
+  else if not AEnabled    then ADest.Brush.Color := Palette.BtnFace
+  else                          ADest.Brush.Color := Palette.Window;
+  ADest.Rectangle(ASquare);
+  DrawSunkenFrame(ADest, Point(ASquare.Left, ASquare.Top),
+    Size(ASquare.Right - ASquare.Left, ASquare.Bottom - ASquare.Top));
+  if AItemState in [cbChecked, cbGrayed] then
+    DrawTickmark(ADest, Point(ASquare.Left + DPIAdjustment(3),
+      ASquare.Top + DPIAdjustment(3)), AState);
+end;
+
 procedure TCDDrawerCommon.DrawCheckListBox(ADest: TCanvas; ASize: TSize;
   AState: TCDControlState; AStateEx: TCDCheckListBoxStateEx);
 var
@@ -2368,23 +2428,15 @@ begin
     end;
 
     { Checkbox square at left of the row. Centred vertically within the
-      row. Same look as TCDCheckBox: sunken frame + tickmark. }
+      row. Same look as TCDCheckBox: sunken frame + tickmark. Delegated so
+      the flat drawer can accent-fill a checked box (its tick is white and
+      would be invisible on the common white face). }
     CheckSquareX := Pad4;
     CheckSquareY := ItemY + (LineHeight - CheckSquareSize) div 2;
 
-    ADest.Brush.Style := bsSolid;
-    ADest.Pen.Style   := psClear;
-    if ItemState = cbGrayed then ADest.Brush.Color := WIN2000_LIGHTGRAY_BACKGROUND
-    else if not IsEnabled    then ADest.Brush.Color := Palette.BtnFace
-    else                          ADest.Brush.Color := Palette.Window;
-    ADest.Rectangle(Bounds(CheckSquareX, CheckSquareY,
-      CheckSquareSize, CheckSquareSize));
-    DrawSunkenFrame(ADest, Point(CheckSquareX, CheckSquareY),
-      Size(CheckSquareSize, CheckSquareSize));
-
-    if ItemState in [cbChecked, cbGrayed] then
-      DrawTickmark(ADest, Point(CheckSquareX + DPIAdjustment(3),
-        CheckSquareY + DPIAdjustment(3)), AState);
+    DrawCheckListBoxSquare(ADest,
+      Bounds(CheckSquareX, CheckSquareY, CheckSquareSize, CheckSquareSize),
+      AState, ItemState, IsEnabled);
 
     ADest.Brush.Style := bsClear;
     TextX := Pad4 + CheckW;
@@ -3019,6 +3071,9 @@ type
       AState: TCDControlState; AStateEx: TCDEditStateEx); override;
     procedure DrawCheckBoxSquare(ADest: TCanvas; ADestPos: TPoint; ASize: TSize;
       AState: TCDControlState; AStateEx: TCDControlStateEx); override;
+    procedure DrawCheckListBoxSquare(ADest: TCanvas; const ASquare: TRect;
+      AState: TCDControlState; AItemState: TCheckBoxState;
+      AEnabled: Boolean); override;
     procedure DrawTickmark(ADest: TFPCustomCanvas; ADestPos: TPoint; AState: TCDControlState); override;
     procedure DrawRadioButtonCircle(ADest: TCanvas; ADestPos: TPoint; ASize: TSize;
       AState: TCDControlState; AStateEx: TCDControlStateEx); override;
@@ -3363,6 +3418,36 @@ begin
       ADestPos.X+2+i, ADestPos.Y+2+lFirstLinesEnd*2+lSpacing5-i);
 end;
 
+procedure TCDDrawerFlat.DrawCheckListBoxSquare(ADest: TCanvas;
+  const ASquare: TRect; AState: TCDControlState; AItemState: TCheckBoxState;
+  AEnabled: Boolean);
+begin
+  { Mirror TCDDrawerFlat.DrawCheckBoxSquare + DrawTickmark: a checked box
+    is accent-filled so the light tickmark is visible. The common base
+    left it white with a white tick, making clicks look like no-ops. }
+  ADest.Pen.Style := psSolid;
+  ADest.Brush.Style := bsSolid;
+  if AItemState in [cbChecked, cbGrayed] then
+  begin
+    ADest.Pen.Color := FLAT_ACCENT;
+    ADest.Brush.Color := FLAT_ACCENT;
+  end
+  else if not AEnabled then
+  begin
+    ADest.Pen.Color := FLAT_BORDER;
+    ADest.Brush.Color := FLAT_FACE_ALT;
+  end
+  else
+  begin
+    ADest.Pen.Color := FLAT_BORDER;
+    ADest.Brush.Color := FLAT_FACE;
+  end;
+  ADest.Rectangle(ASquare);
+  if AItemState in [cbChecked, cbGrayed] then
+    DrawTickmark(ADest, Point(ASquare.Left + DPIAdjustment(3),
+      ASquare.Top + DPIAdjustment(3)), AState);
+end;
+
 procedure TCDDrawerFlat.DrawRadioButtonCircle(ADest: TCanvas; ADestPos: TPoint; ASize: TSize;
   AState: TCDControlState; AStateEx: TCDControlStateEx);
 var
@@ -3403,6 +3488,35 @@ var
   lSize: TSize;
   lArrowState: TCDControlState;
   lBtnW: Integer;
+
+  { Centre the 7px arrowhead inside the arrow button instead of using a
+    fixed offset: the button is 17x17 here (CD_SCROLLBAR_WIDTH), so a
+    hardcoded +5,+5 left the left/right glyphs visibly off-centre. }
+  function ArrowOrigin(const AButton: TRect;
+    ADir: TCDControlState; AArrowSize: Integer): TPoint;
+  var
+    lHalf, lSpanX, lSpanY: Integer;
+  begin
+    lHalf := AArrowSize div 2;
+    if (csfLeftArrow in ADir) or (csfRightArrow in ADir) then
+    begin
+      lSpanX := lHalf + 1;
+      lSpanY := AArrowSize;
+    end
+    else
+    begin
+      lSpanX := AArrowSize;
+      lSpanY := lHalf + 1;
+    end;
+    Result.X := AButton.Left +
+      (AButton.Right - AButton.Left - lSpanX) div 2;
+    Result.Y := AButton.Top +
+      (AButton.Bottom - AButton.Top - lSpanY) div 2;
+    { Right/down glyphs start one pixel inside the origin. }
+    if csfRightArrow in ADir then Dec(Result.X);
+    if csfDownArrow in ADir then Dec(Result.Y);
+  end;
+
 begin
   ADest.Brush.Color := FLAT_TRACK;
   ADest.Brush.Style := bsSolid;
@@ -3422,9 +3536,13 @@ begin
   ADest.Rectangle(Bounds(lPos.X, lPos.Y, lSize.cx, lSize.cy));
   if csfLeftArrow in AState then lArrowState := [csfSunken] else lArrowState := [];
   if csfHorizontal in AState then
-    DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfLeftArrow]+lArrowState)
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfLeftArrow] + lArrowState, 7),
+      [csfLeftArrow] + lArrowState)
   else
-    DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfUpArrow]+lArrowState);
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfUpArrow] + lArrowState, 7),
+      [csfUpArrow] + lArrowState);
 
   if csfHorizontal in AState then lPos.X := lPos.X + ASize.CX - lBtnW
   else lPos.Y := lPos.Y + ASize.CY - lBtnW;
@@ -3435,9 +3553,13 @@ begin
   ADest.Rectangle(Bounds(lPos.X, lPos.Y, lSize.cx, lSize.cy));
   if csfRightArrow in AState then lArrowState := [csfSunken] else lArrowState := [];
   if csfHorizontal in AState then
-    DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfRightArrow]+lArrowState)
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfRightArrow] + lArrowState, 7),
+      [csfRightArrow] + lArrowState)
   else
-    DrawArrow(ADest, Point(lPos.X+5, lPos.Y+5), [csfDownArrow]+lArrowState);
+    DrawArrow(ADest, ArrowOrigin(Rect(lPos.X, lPos.Y, lPos.X + lSize.cx,
+      lPos.Y + lSize.cy), [csfDownArrow] + lArrowState, 7),
+      [csfDownArrow] + lArrowState);
 
   { Thumb: rounded-looking accent-tinted block }
   lPos := Point(0, 0);

@@ -273,6 +273,16 @@ type
     procedure RealSetText(const Value: TCaption); override; // to update on caption changes, don't change this as it might break descendents
     // for descendents to override
     procedure DoChange; virtual;
+    { Reconcile the caret blink timer with the current focus state.
+
+      Normal edits get DoEnter/DoExit through CDSetFocusToControl. An injected
+      edit whose LCL wrapper is focused from the LCL side (the grid's in-place
+      TStringCellEditor is the case in point) never receives those messages,
+      leaving CaretIsVisible False and the caret unpainted -- even though the
+      cell text is visible (the grid paints it from EditorTextChanged). Called
+      from TCDIntfEdit.PrepareControlState so the caret follows LCL focus for
+      every injected edit, which covers all grid flavours uniformly. }
+    procedure EnsureFocusCaret;
     // keyboard
     procedure DoEnter; override;
     procedure DoExit; override;
@@ -2056,6 +2066,19 @@ var
   lAvailableWidth, lMaxStartY, lVisibleLines, lMaxStartX: Integer;
   i, lAcc: Integer;
 begin
+  { This runs from SetSelStartX/SetSelLength, which TCustomEdit.InitializeWnd
+    calls *while* the control handle is being created. FHandle is already set
+    at that point, so HandleAllocated is True -- but the handle's own parent
+    window (WS_CHILD) has not been wired yet. The glyph loop below calls
+    Canvas.TextWidth; Canvas is a TControlCanvas whose HandleNeeded re-enters
+    CreateWnd, which finds WndParent=0 and raises EInvalidOperation 'Control
+    "" has no parent window'. LCL's Application.OnException swallows it, but
+    the rest of InitializeWnd is abandoned -- the in-place grid editor ends
+    up half-initialised (one glyph, no caret) and clicks on edit-like controls
+    appear dead. Skip the measurement while the parent handle is missing;
+    the next call after the handle is fully set up does the real measurement. }
+  if (Parent = nil) or (not Parent.HandleAllocated) then Exit;
+
   // Moved to the left and we need to adjust the text start
   FEditState.VisibleTextStart.X := Min(FEditState.CaretPos.X+1, FEditState.VisibleTextStart.X);
   if FEditState.VisibleTextStart.X < 1 then
@@ -2364,6 +2387,35 @@ end;
 function TCDEdit.IsSomethingSelected: Boolean;
 begin
   Result := FEditState.SelLength <> 0;
+end;
+
+procedure TCDEdit.EnsureFocusCaret;
+begin
+  { Only repair the inconsistent state; never disturb a healthy blink cycle.
+
+    Use csfHasFocus in FState, NOT Focused. For an injected edit (TCDIntfEdit)
+    Self.Focused is always False: GetFocus returns the LCL host control's
+    handle, so TWinControl.Focused never resolves to the injected child. That
+    made this check always take the else branch and switch the caret OFF for
+    every grid in-place editor. TCDIntfEdit.PrepareControlState has just set
+    csfHasFocus from LCLControl.Focused (the authoritative LCL focus), so it
+    is the correct source here. }
+  if csfHasFocus in FState then
+  begin
+    if not FCaretTimer.Enabled then
+    begin
+      FCaretTimer.Enabled := True;
+      FEditState.CaretIsVisible := True;
+      { No Invalidate here: this runs inside PrepareControlState, i.e. already
+        during a paint. The current frame will draw the caret; later frames
+        are driven by the timer's own Invalidate. }
+    end;
+  end
+  else if FCaretTimer.Enabled then
+  begin
+    FCaretTimer.Enabled := False;
+    FEditState.CaretIsVisible := False;
+  end;
 end;
 
 procedure TCDEdit.DoEnter;
@@ -3027,7 +3079,19 @@ begin
   if FEditState.SelStart.X = ANewX then Exit;
   FEditState.SelStart.X := ANewX;
   if FEditState.SelLength = 0 then
+  begin
     FEditState.CaretPos.X := ANewX;
+    { Single line edits scroll horizontally too, and SelStart is the entry the
+      LCL uses when the caret is moved from outside -- the grid's in-place
+      editor does exactly that after it pushes the cell text
+      (TStringCellEditor.msg_SetValue: Text := Value; SelStart := UTF8Length),
+      and the built-in IME lands the insertion point the same way. Without
+      this the caret moved in the state while the view stayed where it was,
+      so the caret was painted past the text area: "a committed word does not
+      scroll right, and neither does the caret". (Same fix as the ohos
+      backend, see D-port note.) }
+    DoManageVisibleTextStart;
+  end;
   Invalidate;
 end;
 
@@ -3179,7 +3243,16 @@ begin
   if FEditState.SelLength = ANewLength then Exit;
   FEditState.SelLength := ANewLength;
   if FEditState.SelLength = 0 then
+  begin
     FEditState.CaretPos.X := FEditState.SelStart.X;
+    FEditState.CaretPos.Y := FEditState.SelStart.Y;
+    { SelStart arrives first, while the old selection still exists, so the
+      caret does not follow it; collapsing the selection to zero length is
+      where the insertion point really lands. Realign the view here as well,
+      otherwise continuing to type after a selection leaves the new glyphs
+      outside the visible area. }
+    DoManageVisibleTextStart;
+  end;
   Invalidate;
 end;
 
@@ -6803,12 +6876,33 @@ end;
 
 procedure TCDSpinEdit.UpDownChangingEx(Sender: TObject;
   var AllowChange: Boolean; NewValue: SmallInt; Direction: TUpDownDirection);
+var
+  lNew: Double;
 begin
-  { Use the NewValue passed in, NOT FUpDown.Position. TCustomUpDown.Click
-    fires OnChanging/OnChangingEx via CanChange BEFORE assigning Position
-    := FCanChangePos, so FUpDown.Position is still the OLD value at this
-    point. Reading it would lag by one click on every click. }
-  Value := NewValue / Power(10, FDecimalPlaces);
+  { TUpDown.Min/Max/Position are SmallInt (16-bit). Storing the scaled value
+    (Value * 10^DecimalPlaces) there overflows as soon as DecimalPlaces is
+    large or the value is out of +-327.67: e.g. DecimalPlaces=2 pushed
+    Max=100000 which truncated to -31072, so the first up-click clamped
+    Position to Max and produced Value=-310.72. Do not encode the value in
+    the UpDown position at all: take the click direction from Direction and
+    step FValue by FIncrement ourselves, then veto the UpDown's own
+    Position update. }
+  AllowChange := False;
+  case Direction of
+    updUp: lNew := FValue + FIncrement;
+    updDown: lNew := FValue - FIncrement;
+  else
+    Exit;
+  end;
+  { Mirror LCL GetLimitedValue: only constrain when MaxValue > MinValue
+    (the default MaxValue=MinValue=0 means "no limit"). }
+  if FMaxValue > FMinValue then
+  begin
+    if lNew < FMinValue then lNew := FMinValue;
+    if lNew > FMaxValue then lNew := FMaxValue;
+  end;
+  if lNew = FValue then Exit;
+  Value := lNew;
   { SetValue updates the injected FValue and Text but does not fire
     DoChange, so the host LCL TCustomFloatSpinEdit never receives the
     CM_TEXTCHANGED that TCDIntfSpinEdit.DoChange dispatches. }
@@ -6849,8 +6943,17 @@ end;
 procedure TCDSpinEdit.SetValue(AValue: Double);
 begin
   if FValue=AValue then Exit;
-  if FValue < FMinValue then Exit;
-  if FValue > FMaxValue then Exit;
+  { Mirror the LCL GetLimitedValue semantics: when MaxValue <= MinValue the
+    spin is unconstrained (this is the default, MaxValue=MinValue=0). The old
+    code applied the range unconditionally and -- worse -- tested the OLD
+    FValue instead of AValue, so once FValue exceeded MaxValue (e.g. the
+    default 3.14 against a pushed-down MaxValue of 0) every arrow click was
+    rejected and the value never changed. }
+  if FMaxValue > FMinValue then
+  begin
+    if AValue < FMinValue then Exit;
+    if AValue > FMaxValue then Exit;
+  end;
   FValue:=AValue;
   DoUpdateText;
   DoUpdateUpDown;
@@ -6865,9 +6968,14 @@ end;
 
 procedure TCDSpinEdit.DoUpdateUpDown;
 begin
-  FUpDown.Min := Round(FMinValue * Power(10, FDecimalPlaces));
-  FUpDown.Max := Round(FMaxValue * Power(10, FDecimalPlaces));
-  FUpDown.Position := Round(FValue * Power(10, FDecimalPlaces));
+  { TUpDown uses SmallInt for Min/Max/Position, so it cannot represent the
+    scaled value (Value * 10^DecimalPlaces) for most inputs. UpDownChangingEx
+    steps FValue itself from Direction and vetoes the position change, so the
+    UpDown only needs a permanently usable range and a neutral position. }
+  FUpDown.Increment := 1;
+  FUpDown.Min := Low(SmallInt);
+  FUpDown.Max := High(SmallInt);
+  FUpDown.Position := 0;
 end;
 
 procedure TCDSpinEdit.DoChange;

@@ -844,12 +844,41 @@ begin
 end;
 
 procedure TCDIntfEdit.PrepareControlState;
+var
+  lMaxRight, lNewWidth: Integer;
 begin
   inherited PrepareControlState;
   if Assigned(LCLControl) and LCLControl.Focused then
     FState := FState + [csfHasFocus]
   else
     FState := FState - [csfHasFocus];
+  { The LCL focuses the grid's in-place editor (TStringCellEditor) from the
+    LCL side, so CDSetFocusToControl never fires DoEnter on this injected
+    control. The cell text is still drawn by the grid, but the caret lives
+    here and needs CaretIsVisible + the blink timer. Reconcile them with the
+    LCL wrapper's focus state just before each paint; healthy edits are a
+    no-op because their DoEnter/DoExit already keep timer and focus in sync. }
+  EnsureFocusCaret;
+
+  { Hosted grid scrollbars occupy the last band of the physical control, so
+    ClientWidth already excludes them. LCL lays the cell editor out against
+    FGCache.ClientWidth, which can still be the full physical width; the
+    editor then paints over the vertical bar. Clamp in-place grid editors to
+    the real client width. The editor class name is used instead of a
+    TCustomGrid type test: adding Grids here creates a circular unit chain
+    that crashes the compiler. Only act on a genuine overflow so normal edits
+    and subsequent paints are no-ops (no extra invalidation). }
+  if Assigned(LCLControl) and Assigned(LCLControl.Parent) and
+     (LCLControl.ClassName = 'TStringCellEditor') then
+  begin
+    lMaxRight := LCLControl.Parent.ClientWidth;
+    if (LCLControl.Left >= 0) and (LCLControl.Left < lMaxRight) then
+    begin
+      lNewWidth := lMaxRight - LCLControl.Left;
+      if LCLControl.Width > lNewWidth then
+        LCLControl.Width := lNewWidth;
+    end;
+  end;
 end;
 
 procedure TCDIntfCheckBox.PrepareControlState;

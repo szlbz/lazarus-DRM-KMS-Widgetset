@@ -172,7 +172,11 @@ type
     FOwner: TWinControl;
     FHSB: TScrollBar;
     FVSB: TScrollBar;
+    FInset: TPoint;               // client-area band currently reserved
+    FUpdatingInset: Boolean;
     FHParams, FVParams: TScrollInfo; // pending values when the bar isn't yet created
+    function BarThickness(ABar: TScrollBar; AHorizontal: Boolean): Integer;
+    procedure UpdateClientInset;
     procedure HSBScroll(Sender: TObject; ScrollCode: TScrollCode; var ScrollPos: Integer);
     procedure VSBScroll(Sender: TObject; ScrollCode: TScrollCode; var ScrollPos: Integer);
     procedure DispatchScroll(LMMsg: Cardinal; ABar: TScrollBar;
@@ -187,6 +191,10 @@ type
     procedure ReadParams(SBStyle: Integer; var Info: TScrollInfo);
     procedure SetVisibility(SBStyle: Integer; bShow: Boolean);  // SB_HORZ / VERT / BOTH
     procedure UpdateBarBounds;
+    { Width/height the visible bars take away from the owner's client area.
+      TCDWidgetSet.GetClientRect subtracts this, so LCL lays out content in
+      the space the bars do not cover. }
+    function ClientInset: TPoint;
   end;
 
 // Returns the TCDScrollBars helper attached to AHandle, creating it on first
@@ -615,6 +623,25 @@ begin
   {$endif}
 end;
 
+{ A group caption is secondary to the controls inside the group, so it is
+  rendered a little smaller than the control font (as GTK / Windows native
+  group boxes do). Both painting sites -- the cached DrawGroupBox frame and
+  the WLDualTextOut glyphs -- go through this single helper so the caption
+  size, the frame notch and the erase rectangle always stay in sync. }
+const
+  CDGroupCaptionFontPercent = 88;
+
+function CDGroupCaptionHeight(AFont: TFont): Integer;
+var
+  lH: Integer;
+begin
+  lH := Abs(AFont.Height);
+  if lH = 0 then lH := MulDiv(AFont.Size, 96, 72);
+  if lH = 0 then lH := 12;
+  Result := MulDiv(lH, CDGroupCaptionFontPercent, 100);
+  if Result < 8 then Result := 8;
+end;
+
 function RenderWinControl(var AImage: TLazIntfImage; var ACanvas: TLazCanvas;
   ACDWinControl: TCDWinControl; ACDForm: TCDForm;
   const AParentClip: TRect): Boolean;
@@ -633,6 +660,7 @@ var
   lGroupPoints: Integer;
   lGroupAscent, lGroupDescent: Integer;
   lGroupCaptionMiddle: Integer;
+  lCaptionFont: TFont;
   lClipRect, lParentClipRect: TRect;
   lBlitDest: TRect;
 begin
@@ -757,8 +785,17 @@ begin
     begin
       lControlCanvas.SaveState;
       lControlStateEx := TCDControlStateEx.Create;
+      lCaptionFont := TFont.Create;
       try
-        lControlStateEx.Font := lWinControl.Font;
+        { Shrink the caption font relative to the group's own font so the
+          title reads as secondary to the controls inside. DrawGroupBox uses
+          AStateEx.Font both for the frame notch (via CDWLCaptionMiddleProc)
+          and for CDTextOutSafe, so scaling here keeps the notch, the frame
+          line and the cached caption glyphs aligned. The glyphs painted on
+          the form canvas further down use CDGroupCaptionHeight too. }
+        lCaptionFont.Assign(lWinControl.Font);
+        lCaptionFont.Height := -CDGroupCaptionHeight(lWinControl.Font);
+        lControlStateEx.Font := lCaptionFont;
         lControlStateEx.Caption := lWinControl.Caption;
         lControlStateEx.ParentRGBColor := lWinControl.GetRGBColorResolvingParent();
         { TCDControlStateEx's fields are plain data with no setter linkage:
@@ -772,6 +809,7 @@ begin
           Size(lWinControl.Width, lWinControl.Height), [], lControlStateEx);
       finally
         lControlStateEx.Free;
+        lCaptionFont.Free;
         lControlCanvas.RestoreState(-1);
       end;
     end;
@@ -816,8 +854,9 @@ begin
   if lDrawControl and (lWinControl is TCustomGroupBox) and (lWinControl.Caption <> '') then
   begin
     FillChar(lLF, SizeOf(lLF), 0);
-    lLF.lfHeight := -Abs(lWinControl.Font.Height);
-    if lLF.lfHeight = 0 then lLF.lfHeight := -12;
+    { Same reduced size as the cached caption above; otherwise the glyphs
+      painted here would be larger than the notch/frame drawn by the drawer. }
+    lLF.lfHeight := -CDGroupCaptionHeight(lWinControl.Font);
     StrPCopy(lLF.lfFaceName, 'default');
     lFontPath := CDWidgetSet.BackendGetFontPath(lLF, '');
     if lFontPath <> '' then
@@ -1518,16 +1557,75 @@ begin
   Result := Bar;
 end;
 
+function TCDScrollBars.BarThickness(ABar: TScrollBar;
+  AHorizontal: Boolean): Integer;
+begin
+  { Width/Height of a TScrollBar defaults to 17 once it has bounds; before
+    that the value is still valid because TScrollBar's constructor sets it.
+    Never report 0: a zero inset would silently disable the reservation. }
+  Result := 0;
+  if ABar = nil then Exit;
+  if AHorizontal then Result := ABar.Height else Result := ABar.Width;
+  if Result <= 0 then Result := 17;
+end;
+
+function TCDScrollBars.ClientInset: TPoint;
+var
+  VBar, HBar: TScrollBar;
+begin
+  Result := Point(0, 0);
+  VBar := GetBar(SB_VERT);
+  if (VBar <> nil) and VBar.Visible then
+    Result.X := BarThickness(VBar, False);
+  HBar := GetBar(SB_HORZ);
+  if (HBar <> nil) and HBar.Visible then
+    Result.Y := BarThickness(HBar, True);
+end;
+
+{ The client-area band the bars occupy is not part of the owner's client
+  rect. Tell the LCL, so TCustomGrid/TMemo/TScrollBox lay their content out
+  in the remaining space and compute their scroll ranges against it.
+
+  Without this the grid keeps using the full control size: the last visible
+  column/row is painted underneath the bars and the scroll range tops out
+  one bar thickness short, so it can never be scrolled into view. }
+procedure TCDScrollBars.UpdateClientInset;
+var
+  lNew: TPoint;
+begin
+  if (FOwner = nil) or FUpdatingInset then Exit;
+  lNew := ClientInset;
+  if (lNew.X = FInset.X) and (lNew.Y = FInset.Y) then Exit;
+  FInset := lNew;
+  { Re-entrancy: invalidating the client rect cache makes the LCL ask the
+    widgetset for the client rect, which calls ClientInset again, and can end
+    in a layout pass that shows/hides bars once more. }
+  FUpdatingInset := True;
+  try
+    FOwner.InvalidateClientRectCache(False);
+    FOwner.Invalidate;
+  finally
+    FUpdatingInset := False;
+  end;
+end;
+
 procedure TCDScrollBars.UpdateBarBounds;
 var
   VBar, HBar: TScrollBar;
-  CW, CH: Integer;
+  CW, CH, InsW, InsH: Integer;
 begin
   if FOwner = nil then Exit;
-  CW := FOwner.ClientWidth;
-  CH := FOwner.ClientHeight;
   VBar := GetBar(SB_VERT);
   HBar := GetBar(SB_HORZ);
+  { The bars sit in the physical box of the owner, but the client rect the
+    owner sees is reduced by ClientInset -- so add the reserved band back
+    here, or the bar would be placed one thickness inside its own slot. }
+  InsW := 0;
+  InsH := 0;
+  if (VBar <> nil) and VBar.Visible then InsW := BarThickness(VBar, False);
+  if (HBar <> nil) and HBar.Visible then InsH := BarThickness(HBar, True);
+  CW := FOwner.ClientWidth + InsW;
+  CH := FOwner.ClientHeight + InsH;
   if (VBar <> nil) and VBar.Visible then
   begin
     if VBar.Width <= 0 then VBar.Width := 17;
@@ -1539,10 +1637,10 @@ begin
   if (HBar <> nil) and HBar.Visible then
   begin
     if HBar.Height <= 0 then HBar.Height := 17;
-    if (VBar <> nil) and VBar.Visible then
-      HBar.SetBounds(0, CH - HBar.Height, Max(1, CW - VBar.Width), HBar.Height)
-    else
-      HBar.SetBounds(0, CH - HBar.Height, Max(1, CW), HBar.Height);
+    { Full width on purpose: the client rect no longer includes the vertical
+      bar, so stopping the horizontal bar at CW - VBar.Width would leave an
+      unpainted square in the bottom-right corner. }
+    HBar.SetBounds(0, CH - HBar.Height, Max(1, CW), HBar.Height);
   end;
 end;
 
@@ -1705,6 +1803,7 @@ begin
   if SBStyle in [SB_HORZ, SB_BOTH] then ApplyOne(SB_HORZ);
   if SBStyle in [SB_VERT, SB_BOTH] then ApplyOne(SB_VERT);
   UpdateBarBounds;
+  UpdateClientInset;
 end;
 
 procedure TCDScrollBars.DispatchScroll(LMMsg: Cardinal; ABar: TScrollBar;

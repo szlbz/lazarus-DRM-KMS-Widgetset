@@ -36,6 +36,7 @@ type
     function DrawComboBoxElement(DC: TCarbonDeviceContext; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;
     function DrawHeaderElement(DC: TCarbonDeviceContext; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;
     function DrawRebarElement(DC: TCarbonDeviceContext; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;*)
+    function DrawButtonElement(DC: TLazCanvas; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;
     function DrawToolBarElement(DC: TLazCanvas; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;
     function DrawTreeviewElement(DC: TLazCanvas; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;
 (*    function DrawWindowElement(DC: TCarbonDeviceContext; Details: TThemedElementDetails; R: TRect; {%H-}ClipRect: PRect): TRect;
@@ -237,6 +238,87 @@ begin
   
   Result := CGRectToRect(ARect);
 end;*)
+
+{------------------------------------------------------------------------------
+  Method:  TCDThemeServices.DrawButtonElement
+
+  TSpeedButton is a TGraphicControl: it paints through
+  ThemeServices.DrawElement with a teButton detail, not through a TCDControl.
+  The stock DrawElement had teButton commented out, so no face/border was
+  painted. This routine now mirrors TCDDrawerFlat.DrawButton: a flat face with
+  one uniform border, plus a state-driven accent so mouse-over is as obvious
+  as on TButton / TBitBtn. The caption is deliberately not drawn here --
+  TCustomSpeedButton.MeasureDraw paints it after PaintBackground.
+ ------------------------------------------------------------------------------}
+function TCDThemeServices.DrawButtonElement(DC: TLazCanvas;
+  Details: TThemedElementDetails; R: TRect; ClipRect: PRect): TRect;
+const
+  { Same flat palette as TCDDrawerFlat; kept local to avoid exporting the
+    drawer's implementation-only constants. }
+  FlatAccent       : TColor = $00FF840A;
+  FlatAccentHover  : TColor = $00FFB266;
+  FlatAccentPress  : TColor = $00FFC799;
+  FlatFace         : TColor = $00F7F9FB;
+  FlatFaceAlt      : TColor = $00EEF2F6;
+  FlatBorder       : TColor = $00D8DEE5;
+var
+  lCanvas: TCanvas;
+  lFace, lBorder: TColor;
+begin
+  Result := R;
+  if (R.Right <= R.Left) or (R.Bottom <= R.Top) then Exit;
+
+  if IsDisabled(Details) then
+  begin
+    lFace := FlatFaceAlt;
+    lBorder := FlatBorder;
+  end
+  else if IsPushed(Details) or IsChecked(Details) then
+  begin
+    lFace := FlatAccentPress;
+    lBorder := FlatAccent;
+  end
+  else if IsHot(Details) then
+  begin
+    lFace := FlatAccentHover;
+    lBorder := FlatAccent;
+  end
+  else
+  begin
+    lFace := FlatFace;
+    lBorder := FlatBorder;
+  end;
+
+  lCanvas := TCanvas.Create;
+  try
+    lCanvas.Handle := HDC(DC);
+    { Fill first, then four explicit border lines. Rectangle() puts its
+      right/bottom edge one pixel outside on this canvas. }
+    lCanvas.Brush.Style := bsSolid;
+    lCanvas.Brush.Color := lFace;
+    lCanvas.FillRect(R.Left, R.Top, R.Right, R.Bottom);
+    lCanvas.Pen.Style := psSolid;
+    lCanvas.Pen.Color := lBorder;
+    lCanvas.Line(R.Left, R.Top, R.Right - 1, R.Top);
+    lCanvas.Line(R.Left, R.Top, R.Left, R.Bottom - 1);
+    lCanvas.Line(R.Left, R.Bottom - 1, R.Right - 1, R.Bottom - 1);
+    lCanvas.Line(R.Right - 1, R.Top, R.Right - 1, R.Bottom - 1);
+
+    { Inner accent ring on hover only, matching the flat button drawer. }
+    if IsHot(Details) and (not IsPushed(Details)) and
+       ((R.Right - R.Left) > 6) and ((R.Bottom - R.Top) > 6) then
+    begin
+      lCanvas.Pen.Color := FlatAccent;
+      lCanvas.Line(R.Left + 2, R.Top + 2, R.Right - 3, R.Top + 2);
+      lCanvas.Line(R.Left + 2, R.Top + 2, R.Left + 2, R.Bottom - 3);
+      lCanvas.Line(R.Left + 2, R.Bottom - 3, R.Right - 3, R.Bottom - 3);
+      lCanvas.Line(R.Right - 3, R.Top + 2, R.Right - 3, R.Bottom - 3);
+    end;
+  finally
+    lCanvas.Handle := 0;
+    lCanvas.Free;
+  end;
+end;
 
 {------------------------------------------------------------------------------
   Method:  TCDThemeServices.DrawToolBarElement
@@ -549,9 +631,9 @@ begin
 
   case Details.Element of
 {      teComboBox: DrawComboBoxElement(Context, Details, R, ClipRect);
-      teButton: DrawButtonElement(Context, Details, R, ClipRect);
       teHeader: DrawHeaderElement(Context, Details, R, ClipRect);
       teRebar: DrawRebarElement(Context, Details, R, ClipRect);}
+  teButton: DrawButtonElement(LazDC, Details, R, ClipRect);
   teToolBar: DrawToolBarElement(LazDC, Details, R, ClipRect);
   teTreeview: DrawTreeviewElement(LazDC, Details, R, ClipRect);
 //      teWindow: DrawWindowElement(Context, Details, R, ClipRect);

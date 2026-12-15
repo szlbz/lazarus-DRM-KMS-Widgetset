@@ -536,10 +536,14 @@ function RegisterCustomGrid: Boolean; alias : 'WSRegisterCustomGrid';
 begin
   { TCustomGrid paints itself (Paint -> DrawAllRows -> DrawCell, all in
     grids.pas) and only needs the base TWSCustomGrid for editor bounds
-    + char dispatch. No customdrawn-specific subclass required. The
-    scrollbar API (ShowScrollBar / ScrollWindowEx) is handled at the
-    LCLIntf level. }
-  RegisterWSComponent(TCustomGrid, TWSCustomGrid);
+    + char dispatch. The scrollbar API (ShowScrollBar / ScrollWindowEx) is
+    handled at the LCLIntf level.
+
+    TCDWSCustomGrid adds one thing: GetDefaultClientRect, which reserves the
+    space taken by the scrollbars hosted inside the control (this backend has
+    no non-client area). Without it the last row/column is painted under the
+    bars and cannot be scrolled into view. }
+  RegisterWSComponent(TCustomGrid, TCDWSCustomGrid);
   Result := True;
 end;
 
