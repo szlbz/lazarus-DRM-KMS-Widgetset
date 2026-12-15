@@ -1727,6 +1727,88 @@ begin
   FMenuPopupOpenFor := Pointer(AMenuItem);
 end;
 
+const
+  DRM_CG_MIN = 0;
+  DRM_CG_MAX = 1;
+  DRM_CG_RESTORE = 2;
+  DRM_CG_CLOSE = 3;
+
+{ One caption button in flat style: no white box, the glyph sits straight on
+  the title strip.  A light wash marks the button under the pointer and the
+  close button turns red, matching every current desktop.  The glyph is a
+  crisp 10x10 pixel shape with a 1px stroke -- the old 2px primitives were
+  chunky and produced a non-square "maximise" box and an off-centre X. }
+procedure DRDrawCaptionButton(AImg: TLazIntfImage; AWinLeft, ADecorTop: LongInt;
+  const ARect: TRect; AKind: Integer; AActive, AHovered: Boolean;
+  ABgR, ABgG, ABgB: Byte);
+var
+  L, T, R, B, GX, GY, I: LongInt;
+  FR, FG, FB, GR, GG, GB: Byte;
+begin
+  if (AImg = nil) or (ARect.Right <= ARect.Left) or
+     (ARect.Bottom <= ARect.Top) then Exit;
+  L := AWinLeft + ARect.Left;
+  T := ADecorTop + ARect.Top;
+  R := AWinLeft + ARect.Right;
+  B := ADecorTop + ARect.Bottom;
+
+  FR := ABgR; FG := ABgG; FB := ABgB;
+  if AHovered then
+  begin
+    if AKind = DRM_CG_CLOSE then
+    begin
+      FR := 232; FG := 17; FB := 35;
+    end
+    else if AActive then
+    begin
+      FR := 80; FG := 112; FB := 160;
+    end
+    else
+    begin
+      FR := 214; FG := 217; FB := 222;
+    end;
+    DRImageFillRect(AImg, L, T, R, B, FR, FG, FB);
+  end;
+
+  if AActive or (AHovered and (AKind = DRM_CG_CLOSE)) then
+  begin
+    GR := 255; GG := 255; GB := 255;
+  end
+  else
+  begin
+    GR := 64; GG := 68; GB := 74;
+  end;
+
+  { 10x10 glyph centred in the button (the rect is 22x22, so the margins
+    come out even at 6px). }
+  GX := L + (R - L - 10) div 2;
+  GY := T + (B - T - 10) div 2;
+
+  case AKind of
+    DRM_CG_MIN:
+      DRImageFillRect(AImg, GX, GY + 5, GX + 10, GY + 6, GR, GG, GB);
+    DRM_CG_MAX:
+      DRImageFrameRect(AImg, GX, GY, GX + 10, GY + 10, 1, GR, GG, GB);
+    DRM_CG_RESTORE:
+      begin
+        { Back square, then the front square occludes its lower-right
+          corner: fill the interior with the button face before outlining
+          it, or the back edges show through. }
+        DRImageFrameRect(AImg, GX, GY, GX + 8, GY + 8, 1, GR, GG, GB);
+        DRImageFillRect(AImg, GX + 3, GY + 3, GX + 9, GY + 9, FR, FG, FB);
+        DRImageFrameRect(AImg, GX + 2, GY + 2, GX + 10, GY + 10, 1, GR, GG, GB);
+      end;
+    DRM_CG_CLOSE:
+      for I := 0 to 9 do
+      begin
+        DRImageFillRect(AImg, GX + I, GY + I, GX + I + 1, GY + I + 1,
+          GR, GG, GB);
+        DRImageFillRect(AImg, GX + 9 - I, GY + I, GX + 10 - I, GY + I + 1,
+          GR, GG, GB);
+      end;
+  end;
+end;
+
 procedure TCDWidgetSet.DRDrawWindow(WI: TDRMWindowInfo);
 var
   LF: TLogFont;
@@ -1740,6 +1822,9 @@ var
   WinBottom, ClientTop: LongInt;
   lFocusPos: TPoint;
   lFX, lFY, lFR, lFB: LongInt;
+  lActive, lHoverWin: Boolean;
+  lPointer: TPoint;
+  lGlyph: Integer;
 begin
   if (WI = nil) or (WI.LCLForm = nil) or (ScreenImage = nil) then Exit;
 
@@ -1822,40 +1907,32 @@ begin
         TitleColor);
     end;
 
-    { Button faces and glyphs, drawn straight into the framebuffer. }
-    DRImageFillRect(ScreenImage,
-      WI.Left + WI.MinBtnRect.Left, DecorTop + WI.MinBtnRect.Top,
-      WI.Left + WI.MinBtnRect.Right, DecorTop + WI.MinBtnRect.Bottom,
-      240, 240, 240);
-    DRImageFillRect(ScreenImage,
-      WI.Left + WI.MaxBtnRect.Left, DecorTop + WI.MaxBtnRect.Top,
-      WI.Left + WI.MaxBtnRect.Right, DecorTop + WI.MaxBtnRect.Bottom,
-      240, 240, 240);
-    DRImageFillRect(ScreenImage,
-      WI.Left + WI.CloseBtnRect.Left, DecorTop + WI.CloseBtnRect.Top,
-      WI.Left + WI.CloseBtnRect.Right, DecorTop + WI.CloseBtnRect.Bottom,
-      240, 240, 240);
+    { Button faces and glyphs, drawn straight into the framebuffer.  Hover
+      comes straight from the pointer cache: every pointer move already
+      repaints, so no extra state is needed. }
+    lActive := (WI = FKeyboardFocus);
+    lPointer := Point(FPointerX - WI.Left, FPointerY - DecorTop);
+    lHoverWin := (DRWindowAt(FPointerX, FPointerY) = WI);
 
-    { Minimise: a short bar at mid height. }
-    Y := DecorTop + WI.MinBtnRect.Top + BtnH div 2 - 1;
-    DRImageFillRect(ScreenImage, WI.Left + WI.MinBtnRect.Left + 6, Y,
-      WI.Left + WI.MinBtnRect.Right - 6, Y + 2, 24, 24, 24);
-
-    { Maximise: a hollow square. }
-    DRImageFrameRect(ScreenImage,
-      WI.Left + WI.MaxBtnRect.Left + 6, DecorTop + WI.MaxBtnRect.Top + 5,
-      WI.Left + WI.MaxBtnRect.Right - 6, DecorTop + WI.MaxBtnRect.Bottom - 5,
-      2, 24, 24, 24);
-
-    { Close: an X. }
-    DRImageDiagonal(ScreenImage,
-      WI.Left + WI.CloseBtnRect.Left + 6, DecorTop + WI.CloseBtnRect.Top + 5,
-      WI.Left + WI.CloseBtnRect.Right - 8, DecorTop + WI.CloseBtnRect.Bottom - 6,
-      2, 24, 24, 24);
-    DRImageDiagonal(ScreenImage,
-      WI.Left + WI.CloseBtnRect.Right - 8, DecorTop + WI.CloseBtnRect.Top + 5,
-      WI.Left + WI.CloseBtnRect.Left + 6, DecorTop + WI.CloseBtnRect.Bottom - 6,
-      2, 24, 24, 24);
+    if ShowMin then
+      DRDrawCaptionButton(ScreenImage, WI.Left, DecorTop, WI.MinBtnRect,
+        DRM_CG_MIN, lActive,
+        lHoverWin and PtInRect(WI.MinBtnRect, lPointer),
+        TitleR, TitleG, TitleB);
+    if ShowMax then
+    begin
+      if WI.Maximized then lGlyph := DRM_CG_RESTORE
+      else lGlyph := DRM_CG_MAX;
+      DRDrawCaptionButton(ScreenImage, WI.Left, DecorTop, WI.MaxBtnRect,
+        lGlyph, lActive,
+        lHoverWin and PtInRect(WI.MaxBtnRect, lPointer),
+        TitleR, TitleG, TitleB);
+    end;
+    if ShowClose then
+      DRDrawCaptionButton(ScreenImage, WI.Left, DecorTop, WI.CloseBtnRect,
+        DRM_CG_CLOSE, lActive,
+        lHoverWin and PtInRect(WI.CloseBtnRect, lPointer),
+        TitleR, TitleG, TitleB);
   end;
 
   { Menu strip sits between the caption and the client image. }
