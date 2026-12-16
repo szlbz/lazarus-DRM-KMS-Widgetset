@@ -102,6 +102,6 @@ echo liaobo | sudo -S systemctl start gdm3
 <img width="1871" height="1210" alt="QQ_2026-12-13_09-22-25" src="https://github.com/user-attachments/assets/cf320870-c959-4f4a-9677-707dd63dd1a9" />
 <img width="1874" height="1215" alt="QQ_2026-12-13_09-22-49" src="https://github.com/user-attachments/assets/babdfb49-2db1-418f-976c-ce32465daeab" />
 <img width="1280" height="800" alt="image" src="https://github.com/user-attachments/assets/f32301d3-2103-4975-b686-846c80995020" />
-
 <img width="441" height="299" alt="QQ_2026-12-13_09-24-08" src="https://github.com/user-attachments/assets/6b5f9eb6-1a0b-4520-ac12-1c5299fae566" />
+<img width="1789" height="1199" alt="QQ_2026-12-16_15-47-52" src="https://github.com/user-attachments/assets/adb84b97-5296-443a-bca3-1c030964d08c" />
 
