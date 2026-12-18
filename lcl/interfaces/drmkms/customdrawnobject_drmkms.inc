@@ -2718,6 +2718,10 @@ end;
 
 procedure TCDWidgetSet.AppProcessMessages;
 begin
+  { Execute methods queued by TThread.Synchronize() on the main thread.
+    Keep this before the DRM guard so a worker calling Synchronize() is
+    never left blocked while the DRM device is unavailable. }
+  CheckSynchronize();
   if DRM = nil then Exit;
   DRHandleInput;
   DRPaintAllPending;
