@@ -1117,6 +1117,10 @@ begin
         and (lRegionOfEvent = lCurCDControl.Region) then
         Result := lCurCDControl.CDControl;
 
+      { 禁用控件（含其注入子控件）不接收鼠标：命中无效时继续查 Z 序
+        更低的兄弟，最终落到父容器或窗体，与原生窗口系统的行为一致。 }
+      if not Result.IsEnabled then Continue;
+
       Exit;
     end;
   end;
@@ -1619,11 +1623,11 @@ begin
   HBar := GetBar(SB_HORZ);
   { The bars sit in the physical box of the owner, but the client rect the
     owner sees is reduced by ClientInset -- so add the reserved band back
-    here, or the bar would be placed one thickness inside its own slot. }
-  InsW := 0;
-  InsH := 0;
-  if (VBar <> nil) and VBar.Visible then InsW := BarThickness(VBar, False);
-  if (HBar <> nil) and HBar.Visible then InsH := BarThickness(HBar, True);
+    here, or the bar would be placed one thickness inside its own slot.
+    FInset is the inset currently reflected in FOwner.ClientWidth/Height
+    (SetVisibility updates it first), so this is the exact physical size. }
+  InsW := FInset.X;
+  InsH := FInset.Y;
   CW := FOwner.ClientWidth + InsW;
   CH := FOwner.ClientHeight + InsH;
   if (VBar <> nil) and VBar.Visible then
@@ -1802,8 +1806,17 @@ procedure TCDScrollBars.SetVisibility(SBStyle: Integer; bShow: Boolean);
 begin
   if SBStyle in [SB_HORZ, SB_BOTH] then ApplyOne(SB_HORZ);
   if SBStyle in [SB_VERT, SB_BOTH] then ApplyOne(SB_VERT);
-  UpdateBarBounds;
+  { Recompute the client inset BEFORE positioning the bars. UpdateClientInset
+    invalidates the owner's cached client rect, so the ClientWidth/Height read
+    by UpdateBarBounds already exclude the bar band and adding FInset back
+    yields the physical box. The old order (bounds first, inset second) used
+    the pre-inset client width and added the bar thickness on top: the
+    vertical bar landed one thickness past the control's right edge (clipped
+    away entirely) and the horizontal bar became one thickness too wide (its
+    right arrow clipped off) on the one ShowScrollBar call that made the bar
+    visible, unless a later call happened to correct it. }
   UpdateClientInset;
+  UpdateBarBounds;
 end;
 
 procedure TCDScrollBars.DispatchScroll(LMMsg: Cardinal; ABar: TScrollBar;

@@ -2700,6 +2700,8 @@ end;
 
 procedure TCDWidgetSet.AppInit(var ScreenInfo: TScreenInfo);
 begin
+  { Thread that runs the LCL; SendMessage delivers directly when called here. }
+  FLCLThreadID := GetCurrentThreadID;
   ScreenInfo.PixelsPerInchX := 96;
   ScreenInfo.PixelsPerInchY := 96;
   ScreenInfo.ColorDepth := 32;
@@ -2722,6 +2724,8 @@ begin
     Keep this before the DRM guard so a worker calling Synchronize() is
     never left blocked while the DRM device is unavailable. }
   CheckSynchronize();
+  { Deliver PostMessage / cross-thread SendMessage requests. }
+  CDDrainWindowMessages;
   if DRM = nil then Exit;
   DRHandleInput;
   DRPaintAllPending;

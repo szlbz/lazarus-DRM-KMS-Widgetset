@@ -81,6 +81,13 @@ type
 
     // Clipboard support
     FClipBoardFormats: TStringList;
+
+    { Posted messages and cross-thread SendMessage requests. FMsgQueue holds
+      PCDWindowMessage entries: allocated by the producer thread, delivered
+      and freed by CDDrainWindowMessages on the LCL thread. }
+    FMsgQueue: TFPList;
+    FMsgLock: TRTLCriticalSection;
+    FLCLThreadID: TThreadID;
   public
     FWindowList:      TFPList;          { TDRMWindowInfo, bottom -> top }
     FTimerList:       TFPList;          { TDRMTimer }
@@ -354,6 +361,20 @@ uses
   CustomDrawnWSForms,
   customdrawnprivate,
   LCLMessageGlue;
+
+type
+  { One entry in TCDWidgetSet.FMsgQueue (PostMessage / cross-thread
+    SendMessage). For SendMessage the producer blocks on DoneEvent until the
+    LCL thread has delivered the message and stored MsgResult. }
+  PCDWindowMessage = ^TCDWindowMessage;
+  TCDWindowMessage = record
+    Target: HWND;
+    Msg: Cardinal;
+    WParamData: WParam;
+    LParamData: LParam;
+    DoneEvent: PRTLEvent;
+    MsgResult: LResult;
+  end;
 
 { TLazCDCustomFont }
 
