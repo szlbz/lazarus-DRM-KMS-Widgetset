@@ -92,7 +92,7 @@ end;"/>
         <Item1>
           <Identifier Value="LCLWidgetType"/>
           <Description Value="gtk3"/>
-          <Values Count="17">
+          <Values Count="15">
             <Item1 Value="gtk"/>
             <Item2 Value="gtk2"/>
             <Item3 Value="qt"/>
@@ -107,11 +107,9 @@ end;"/>
             <Item12 Value="customdrawn"/>
             <Item13 Value="gtk3"/>
             <Item14 Value="mui"/>
-            <Item15 Value="wayland"/>
-            <Item16 Value="drmkms"/>
-            <Item17 Value="ohos"/>
+            <Item15 Value="drmkms"/>
           </Values>
-          <ValueDescriptions Count="17"/>
+          <ValueDescriptions Count="16"/>
         </Item1>
         <Item2>
           <Identifier Value="fpGUIPlatform"/>
