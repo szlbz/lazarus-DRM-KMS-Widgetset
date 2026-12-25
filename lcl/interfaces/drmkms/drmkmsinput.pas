@@ -31,11 +31,27 @@ const
   ABS_X = $00;
   ABS_Y = $01;
 
+  { Multi-touch axes (linux/input-event-codes.h).  Capacitive panels such
+    as the Waveshare DSI touch screens report contact data through these
+    (protocol B: slot + tracking id; protocol A: position only). }
+  ABS_MT_SLOT = $2F;
+  ABS_MT_POSITION_X = $35;
+  ABS_MT_POSITION_Y = $36;
+  ABS_MT_TRACKING_ID = $39;
+
+  SYN_MT_REPORT = $02;
+
+  BTN_TOUCH = $14A;
   BTN_LEFT = $110;
   BTN_RIGHT = $111;
   BTN_MIDDLE = $112;
 
   SYN_REPORT = $00;
+
+  { Maximum simultaneous contacts tracked for a touchscreen.  Kernel
+    touchscreens use up to 10; 16 leaves headroom without growing the
+    per-device state noticeably. }
+  DRM_MAX_TOUCH_SLOTS = 16;
 
   { _IOR('E', 0x40 + axis, struct input_absinfo) }
   EVIOCGABS_BASE = cuint32($80000000) or cuint32(24 shl 16) or
@@ -58,6 +74,13 @@ type
     Kind: TDRMInputKind;
     Code: LongWord;
     Value: LongInt;
+    { Touch-synthesised pointer/button events carry the screen coordinate
+      they were produced at.  A read batch can hold several touch frames,
+      and DRMPointerX/Y already reflects the last one by the time the queue
+      is drained, so without these fields a tap would click at the wrong
+      spot.  Mouse/key events leave HasXY False. }
+    HasXY: Boolean;
+    X, Y: LongInt;
   end;
 
   TDRMAbsInfo = record
@@ -70,6 +93,32 @@ type
     Path: string;
     HasAbsX, HasAbsY: Boolean;
     AbsMinX, AbsMaxX, AbsMinY, AbsMaxY: LongInt;
+    HasMTPosX, HasMTPosY: Boolean;
+    MTMinX, MTMaxX, MTMinY, MTMaxY: LongInt;
+    HasBtnTouch: Boolean;
+    { A mouse (or touchpad / absolute pointing device) rather than a
+      touchscreen.  The software cursor is only drawn while one of these is
+      attached, so a touch-only panel has no arrow stuck on screen. }
+    IsMouse: Boolean;
+    { MultiTouch: the device reports ABS_MT_POSITION_X/Y; UsesSlotTracking:
+      protocol B with ABS_MT_TRACKING_ID; TouchCapable: this device is
+      driven through the touch state machine instead of the plain ABS
+      pointer path. }
+    MultiTouch, UsesSlotTracking, TouchCapable: Boolean;
+    { Touch frame state, updated by DRMInputReadAll as raw events arrive
+      and evaluated once per SYN_REPORT. }
+    CurSlot: Integer;
+    PrimarySlot: Integer;
+    SlotActive, SlotHasX, SlotHasY: array[0..DRM_MAX_TOUCH_SLOTS - 1] of Boolean;
+    SlotX, SlotY: array[0..DRM_MAX_TOUCH_SLOTS - 1] of LongInt;
+    BtnTouchDown: Boolean;
+    FrameMTXValid, FrameMTYValid: Boolean;
+    FrameMTX, FrameMTY: LongInt;
+    AbsCurX, AbsCurY: LongInt;
+    AbsCurHasX, AbsCurHasY: Boolean;
+    TouchDown: Boolean;
+    LastTouchX, LastTouchY: LongInt;
+    LastEmittedX, LastEmittedY: LongInt;
     constructor Create(const APath: string; AFd: cint);
     destructor Destroy; override;
     procedure ReadAbsInfo;
@@ -81,7 +130,8 @@ type
     FHead: Integer;
   public
     procedure Clear;
-    procedure Add(Kind: TDRMInputKind; Code: LongWord; Value: LongInt);
+    procedure Add(Kind: TDRMInputKind; Code: LongWord; Value: LongInt;
+      AHasXY: Boolean = False; AX: LongInt = 0; AY: LongInt = 0);
     function Get(out E: TDRMInputEvent): Boolean;
     function Count: Integer;
   end;
@@ -111,6 +161,7 @@ procedure DRMInputReadAll;
 procedure DRMInputRescan;
 function DRMInputFdCount: Integer;
 procedure DRMInputGetFds(var Fds: array of cint; var Count: Integer);
+function DRMInputHasMouse: Boolean;
 
 implementation
 
@@ -157,6 +208,27 @@ begin
   if Result >= AScreenSize then Result := AScreenSize - 1;
 end;
 
+{ EVIOCGBIT(ev, len) = _IOC(_IOC_READ, 'E', 0x20 + ev, len).  Used to tell
+  a real touchscreen from a plain absolute pointer (e.g. VMware's VMMouse):
+  only devices advertising BTN_TOUCH or ABS_MT_POSITION_* take the touch
+  path. }
+function DRMInputEvdevHasBit(Fd: cint; EvType, Bit: LongWord): Boolean;
+var
+  Bits: array[0..63] of Byte;
+  Req: cuint32;
+  N: cint;
+begin
+  Result := False;
+  if Fd < 0 then Exit;
+  if (Bit shr 3) >= SizeOf(Bits) then Exit;
+  FillChar(Bits, SizeOf(Bits), 0);
+  Req := cuint32($80000000) or cuint32(SizeOf(Bits) shl 16) or
+         (cuint32(Ord('E')) shl 8) or cuint32($20 + EvType);
+  N := DRMInputIoctl(Fd, Req, @Bits);
+  if N < 0 then Exit;
+  Result := (Bits[Bit shr 3] and (1 shl (Bit and 7))) <> 0;
+end;
+
 procedure TDRMInputDevice.ReadAbsInfo;
 var
   AI: TDRMAbsInfo;
@@ -167,6 +239,38 @@ begin
   AbsMaxX := 0;
   AbsMinY := 0;
   AbsMaxY := 0;
+  HasMTPosX := False;
+  HasMTPosY := False;
+  MTMinX := 0;
+  MTMaxX := 0;
+  MTMinY := 0;
+  MTMaxY := 0;
+  HasBtnTouch := False;
+  IsMouse := False;
+  MultiTouch := False;
+  UsesSlotTracking := False;
+  TouchCapable := False;
+  CurSlot := 0;
+  PrimarySlot := -1;
+  BtnTouchDown := False;
+  FrameMTXValid := False;
+  FrameMTYValid := False;
+  FrameMTX := 0;
+  FrameMTY := 0;
+  AbsCurX := 0;
+  AbsCurY := 0;
+  AbsCurHasX := False;
+  AbsCurHasY := False;
+  TouchDown := False;
+  LastTouchX := 0;
+  LastTouchY := 0;
+  LastEmittedX := -1;
+  LastEmittedY := -1;
+  FillChar(SlotActive, SizeOf(SlotActive), 0);
+  FillChar(SlotHasX, SizeOf(SlotHasX), 0);
+  FillChar(SlotHasY, SizeOf(SlotHasY), 0);
+  FillChar(SlotX, SizeOf(SlotX), 0);
+  FillChar(SlotY, SizeOf(SlotY), 0);
   if Fd < 0 then Exit;
   FillChar(AI, SizeOf(AI), 0);
   if DRMInputIoctl(Fd, EVIOCGABS_BASE + ABS_X, @AI) >= 0 then
@@ -182,6 +286,54 @@ begin
     AbsMinY := AI.Minimum;
     AbsMaxY := AI.Maximum;
   end;
+
+  { Multi-touch panels (Goodix / FT5x06 etc. on DSI panels) expose the
+    MT axes even when ABS_X/ABS_Y are absent or only carry single-touch
+    legacy values. }
+  HasMTPosX := DRMInputEvdevHasBit(Fd, EV_ABS, ABS_MT_POSITION_X);
+  HasMTPosY := DRMInputEvdevHasBit(Fd, EV_ABS, ABS_MT_POSITION_Y);
+  if HasMTPosX then
+  begin
+    FillChar(AI, SizeOf(AI), 0);
+    if DRMInputIoctl(Fd, EVIOCGABS_BASE + ABS_MT_POSITION_X, @AI) >= 0 then
+    begin
+      MTMinX := AI.Minimum;
+      MTMaxX := AI.Maximum;
+    end
+    else
+      HasMTPosX := False;
+  end;
+  if HasMTPosY then
+  begin
+    FillChar(AI, SizeOf(AI), 0);
+    if DRMInputIoctl(Fd, EVIOCGABS_BASE + ABS_MT_POSITION_Y, @AI) >= 0 then
+    begin
+      MTMinY := AI.Minimum;
+      MTMaxY := AI.Maximum;
+    end
+    else
+      HasMTPosY := False;
+  end;
+  HasBtnTouch := DRMInputEvdevHasBit(Fd, EV_KEY, BTN_TOUCH);
+  MultiTouch := HasMTPosX and HasMTPosY;
+  UsesSlotTracking := MultiTouch and
+    DRMInputEvdevHasBit(Fd, EV_ABS, ABS_MT_TRACKING_ID);
+  TouchCapable := MultiTouch or (HasAbsX and HasAbsY and HasBtnTouch);
+  { Mouse-class device: relative pointer (USB mouse, touchpad) or an
+    absolute pointer that is not a touch panel (e.g. VMMouse).  A panel
+    that also advertises BTN_TOUCH/MT axes is TouchCapable and excluded,
+    so the touchscreen itself never keeps the cursor visible. }
+  IsMouse :=
+    (DRMInputEvdevHasBit(Fd, EV_REL, REL_X) and
+     DRMInputEvdevHasBit(Fd, EV_REL, REL_Y))
+    or (HasAbsX and HasAbsY and (not TouchCapable) and
+        DRMInputEvdevHasBit(Fd, EV_KEY, BTN_LEFT));
+  if TouchCapable then
+    WriteLn(StdErr, 'DRM input: touch device ', Path, ' MT=', MultiTouch,
+      ' slotTracking=', UsesSlotTracking, ' btnTouch=', HasBtnTouch,
+      ' MT=', MTMinX, '..', MTMaxX, 'x', MTMinY, '..', MTMaxY)
+  else if IsMouse then
+    WriteLn(StdErr, 'DRM input: mouse device ', Path);
 end;
 
 constructor TDRMInputDevice.Create(const APath: string; AFd: cint);
@@ -217,7 +369,8 @@ begin
   FHead := 0;
 end;
 
-procedure TDRMInputQueue.Add(Kind: TDRMInputKind; Code: LongWord; Value: LongInt);
+procedure TDRMInputQueue.Add(Kind: TDRMInputKind; Code: LongWord; Value: LongInt;
+  AHasXY: Boolean; AX: LongInt; AY: LongInt);
 var
   N: Integer;
 begin
@@ -226,6 +379,9 @@ begin
   FItems[N].Kind := Kind;
   FItems[N].Code := Code;
   FItems[N].Value := Value;
+  FItems[N].HasXY := AHasXY;
+  FItems[N].X := AX;
+  FItems[N].Y := AY;
 end;
 
 function TDRMInputQueue.Get(out E: TDRMInputEvent): Boolean;
@@ -357,6 +513,111 @@ begin
   end;
 end;
 
+{ Evaluate one touch frame at SYN_REPORT and turn the primary contact into
+  the same pointer movement / BTN_LEFT events a mouse produces, so every
+  existing click, drag and hit-test path works unchanged. }
+procedure DRMInputTouchFrame(Dev: TDRMInputDevice);
+var
+  DesiredDown, HasPos: Boolean;
+  RawX, RawY, SX, SY: LongInt;
+  I: Integer;
+begin
+  DesiredDown := False;
+  HasPos := False;
+  RawX := 0;
+  RawY := 0;
+
+  if Dev.UsesSlotTracking then
+  begin
+    { Protocol B: tracking ids mark which slots hold a contact.  If the
+      current primary lifted while another finger is still down, promote
+      the lowest remaining active slot instead of waiting for a new id. }
+    if Dev.PrimarySlot < 0 then
+      for I := 0 to DRM_MAX_TOUCH_SLOTS - 1 do
+        if Dev.SlotActive[I] then
+        begin
+          Dev.PrimarySlot := I;
+          Break;
+        end;
+    if (Dev.PrimarySlot >= 0) and Dev.SlotHasX[Dev.PrimarySlot] and
+       Dev.SlotHasY[Dev.PrimarySlot] then
+    begin
+      DesiredDown := True;
+      RawX := Dev.SlotX[Dev.PrimarySlot];
+      RawY := Dev.SlotY[Dev.PrimarySlot];
+      HasPos := True;
+    end;
+  end
+  else if Dev.MultiTouch then
+  begin
+    { Protocol A (or a single-slot MT driver): contact state comes from
+      BTN_TOUCH, coordinates from the first contact of the frame. }
+    DesiredDown := Dev.BtnTouchDown;
+    if Dev.FrameMTXValid and Dev.FrameMTYValid then
+    begin
+      RawX := Dev.FrameMTX;
+      RawY := Dev.FrameMTY;
+      HasPos := True;
+    end;
+    Dev.FrameMTXValid := False;
+    Dev.FrameMTYValid := False;
+  end
+  else
+  begin
+    { Single-touch panel: ABS_X/ABS_Y plus BTN_TOUCH. }
+    DesiredDown := Dev.BtnTouchDown;
+    if Dev.AbsCurHasX and Dev.AbsCurHasY then
+    begin
+      RawX := Dev.AbsCurX;
+      RawY := Dev.AbsCurY;
+      HasPos := True;
+    end;
+  end;
+
+  if HasPos then
+  begin
+    if Dev.MultiTouch then
+    begin
+      SX := DRMScaleAbs(RawX, Dev.MTMinX, Dev.MTMaxX, DRMScreenWidth);
+      SY := DRMScaleAbs(RawY, Dev.MTMinY, Dev.MTMaxY, DRMScreenHeight);
+    end
+    else
+    begin
+      SX := DRMScaleAbs(RawX, Dev.AbsMinX, Dev.AbsMaxX, DRMScreenWidth);
+      SY := DRMScaleAbs(RawY, Dev.AbsMinY, Dev.AbsMaxY, DRMScreenHeight);
+    end;
+    Dev.LastTouchX := SX;
+    Dev.LastTouchY := SY;
+  end;
+
+  if DesiredDown then
+  begin
+    if HasPos then
+    begin
+      DRMPointerX := SX;
+      DRMPointerY := SY;
+      if (not Dev.TouchDown) or (Dev.LastEmittedX <> SX) or
+         (Dev.LastEmittedY <> SY) then
+      begin
+        DRMInputQueue.Add(ikAbs, 0, 0, True, SX, SY);
+        Dev.LastEmittedX := SX;
+        Dev.LastEmittedY := SY;
+      end;
+      if not Dev.TouchDown then
+      begin
+        Dev.TouchDown := True;
+        DRMInputQueue.Add(ikKey, BTN_LEFT, 1, True, SX, SY);
+      end;
+    end;
+  end
+  else if Dev.TouchDown then
+  begin
+    Dev.TouchDown := False;
+    DRMInputQueue.Add(ikKey, BTN_LEFT, 0, True,
+      Dev.LastTouchX, Dev.LastTouchY);
+  end;
+end;
+
 procedure DRMInputReadAll;
 var
   Buf: array[0..63] of TInputEventRaw;
@@ -371,7 +632,7 @@ begin
   begin
     Dev := TDRMInputDevice(DRMInputDevices[J]);
     repeat
-      N := FpRead(TDRMInputDevice(DRMInputDevices[J]).Fd, Buf, SizeOf(Buf));
+      N := FpRead(Dev.Fd, Buf, SizeOf(Buf));
       if N <= 0 then Break;
       I := 0;
       while (I + SizeOf(TInputEventRaw)) <= N do
@@ -382,20 +643,31 @@ begin
         begin
           DRMDebugFirstRel := True;
           WriteLn(StdErr, 'DRM input: first REL code=', E.Code,
-            ' value=', E.Value, ' device=', TDRMInputDevice(DRMInputDevices[J]).Path);
+            ' value=', E.Value, ' device=', Dev.Path);
         end;
         if (not DRMDebugFirstBtn) and (E.EvType = EV_KEY) and
            (E.Code = BTN_LEFT) then
         begin
           DRMDebugFirstBtn := True;
           WriteLn(StdErr, 'DRM input: first BTN_LEFT value=', E.Value,
-            ' device=', TDRMInputDevice(DRMInputDevices[J]).Path);
+            ' device=', Dev.Path);
         end;
         if DRMDebugKeys and (E.EvType = EV_KEY) then
           WriteLn(StdErr, 'DRM input: key code=', E.Code, ' value=', E.Value,
-            ' device=', TDRMInputDevice(DRMInputDevices[J]).Path);
+            ' device=', Dev.Path);
         case E.EvType of
-          EV_KEY: DRMInputQueue.Add(ikKey, E.Code, E.Value);
+          EV_SYN:
+            if (E.Code = SYN_REPORT) and Dev.TouchCapable then
+              DRMInputTouchFrame(Dev);
+          EV_KEY:
+            { BTN_TOUCH is the contact state of single-touch/protocol A
+              panels, not a keyboard key.  Protocol B panels are driven by
+              ABS_MT_TRACKING_ID instead.  Either way it must not reach the
+              key mapper. }
+            if E.Code = BTN_TOUCH then
+              Dev.BtnTouchDown := E.Value <> 0
+            else
+              DRMInputQueue.Add(ikKey, E.Code, E.Value);
           EV_REL:
             begin
               DRMInputQueue.Add(ikRel, E.Code, E.Value);
@@ -405,6 +677,72 @@ begin
               end;
             end;
           EV_ABS:
+            if Dev.MultiTouch then
+            begin
+              case E.Code of
+                ABS_MT_SLOT:
+                  if (E.Value >= 0) and (E.Value < DRM_MAX_TOUCH_SLOTS) then
+                    Dev.CurSlot := E.Value;
+                ABS_MT_TRACKING_ID:
+                  if Dev.UsesSlotTracking then
+                  begin
+                    if E.Value >= 0 then
+                    begin
+                      Dev.SlotActive[Dev.CurSlot] := True;
+                      Dev.SlotHasX[Dev.CurSlot] := False;
+                      Dev.SlotHasY[Dev.CurSlot] := False;
+                      if Dev.PrimarySlot < 0 then
+                        Dev.PrimarySlot := Dev.CurSlot;
+                    end
+                    else
+                    begin
+                      Dev.SlotActive[Dev.CurSlot] := False;
+                      Dev.SlotHasX[Dev.CurSlot] := False;
+                      Dev.SlotHasY[Dev.CurSlot] := False;
+                      if Dev.PrimarySlot = Dev.CurSlot then
+                        Dev.PrimarySlot := -1;
+                    end;
+                  end;
+                ABS_MT_POSITION_X:
+                  if Dev.UsesSlotTracking then
+                  begin
+                    Dev.SlotX[Dev.CurSlot] := E.Value;
+                    Dev.SlotHasX[Dev.CurSlot] := True;
+                  end
+                  else if not Dev.FrameMTXValid then
+                  begin
+                    Dev.FrameMTX := E.Value;
+                    Dev.FrameMTXValid := True;
+                  end;
+                ABS_MT_POSITION_Y:
+                  if Dev.UsesSlotTracking then
+                  begin
+                    Dev.SlotY[Dev.CurSlot] := E.Value;
+                    Dev.SlotHasY[Dev.CurSlot] := True;
+                  end
+                  else if not Dev.FrameMTYValid then
+                  begin
+                    Dev.FrameMTY := E.Value;
+                    Dev.FrameMTYValid := True;
+                  end;
+              end;
+            end
+            else if Dev.TouchCapable then
+            begin
+              case E.Code of
+                ABS_X:
+                  begin
+                    Dev.AbsCurX := E.Value;
+                    Dev.AbsCurHasX := True;
+                  end;
+                ABS_Y:
+                  begin
+                    Dev.AbsCurY := E.Value;
+                    Dev.AbsCurHasY := True;
+                  end;
+              end;
+            end
+            else
             begin
               DRMInputQueue.Add(ikAbs, E.Code, E.Value);
               case E.Code of
@@ -447,6 +785,17 @@ function DRMInputFdCount: Integer;
 begin
   if DRMInputDevices = nil then Result := 0
   else Result := DRMInputDevices.Count;
+end;
+
+function DRMInputHasMouse: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if DRMInputDevices = nil then Exit;
+  for I := 0 to DRMInputDevices.Count - 1 do
+    if TDRMInputDevice(DRMInputDevices[I]).IsMouse then
+      Exit(True);
 end;
 
 procedure DRMInputGetFds(var Fds: array of cint; var Count: Integer);

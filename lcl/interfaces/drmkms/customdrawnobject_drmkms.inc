@@ -434,6 +434,14 @@ begin
         end;
       ikAbs:
         begin
+          { A touch frame synthesises this event with the screen coordinate
+            it was sampled at; multiple frames can be queued in one read,
+            so restore it here instead of relying on the latest global. }
+          if E.HasXY then
+          begin
+            DRMPointerX := E.X;
+            DRMPointerY := E.Y;
+          end;
           DRUpdatePointer;
           FPointerX := DRMPointerX;
           FPointerY := DRMPointerY;
@@ -491,6 +499,12 @@ begin
           if (E.Code = BTN_LEFT) or (E.Code = BTN_RIGHT) or
              (E.Code = BTN_MIDDLE) then
           begin
+            { Touch taps arrive as BTN_LEFT with their coordinate attached. }
+            if E.HasXY then
+            begin
+              DRMPointerX := E.X;
+              DRMPointerY := E.Y;
+            end;
             DRHandleMouseButton(E.Code, E.Value);
             Continue;
           end;
@@ -2553,8 +2567,10 @@ begin
   DRDrawSoftKeyboard;
 
   { Software cursor: standard arrow pointer, hot spot on its tip.  Drawn
-    last so it is never covered by window chrome. }
-  DRCursorDrawArrow(ScreenImage, FPointerX, FPointerY);
+    last so it is never covered by window chrome.  Only shown while a
+    mouse-class device is attached: touch-only panels get no arrow. }
+  if FMousePresent then
+    DRCursorDrawArrow(ScreenImage, FPointerX, FPointerY);
 
   { IME candidate window on top of everything: it follows the pointer, so
     the cursor must not end up on top of it. }
@@ -2678,6 +2694,7 @@ begin
     middle instead of at (0,0). }
   FPointerX := DRMPointerX;
   FPointerY := DRMPointerY;
+  FMousePresent := DRMInputHasMouse;
   FNeedRepaint := True;
 end;
 
@@ -2719,6 +2736,8 @@ begin
 end;
 
 procedure TCDWidgetSet.AppProcessMessages;
+var
+  Present: Boolean;
 begin
   { Execute methods queued by TThread.Synchronize() on the main thread.
     Keep this before the DRM guard so a worker calling Synchronize() is
@@ -2727,6 +2746,18 @@ begin
   { Deliver PostMessage / cross-thread SendMessage requests. }
   CDDrainWindowMessages;
   if DRM = nil then Exit;
+  { DRMInputRescan (in AppWaitMessage) adds/removes devices; when the
+    mouse presence flips, recompose so the cursor appears or disappears. }
+  Present := DRMInputHasMouse;
+  if Present <> FMousePresent then
+  begin
+    FMousePresent := Present;
+    if Present then
+      WriteLn(StdErr, 'DRM input: mouse attached, cursor shown')
+    else
+      WriteLn(StdErr, 'DRM input: no mouse, cursor hidden');
+    FNeedRepaint := True;
+  end;
   DRHandleInput;
   DRPaintAllPending;
 end;

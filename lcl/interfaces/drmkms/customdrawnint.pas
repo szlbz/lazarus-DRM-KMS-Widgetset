@@ -143,6 +143,10 @@ type
       otherwise closing a dialog also clicks the button behind it. }
     FPressedWI:       TDRMWindowInfo;
     FNeedRepaint:     Boolean;
+    { Whether a mouse-class evdev device is currently attached.  The
+      software cursor is only composed while this is True; touch-only
+      panels therefore show no arrow, and hot-plugging a mouse turns it on. }
+    FMousePresent:    Boolean;
     { Reused container for submenus opened from the self-drawn menu bar.
       Kept alive across clicks: the popup form holds a reference while it
       is on screen, so freeing it on the next click would leave a dangling
