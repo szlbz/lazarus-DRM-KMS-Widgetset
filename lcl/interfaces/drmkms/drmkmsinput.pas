@@ -108,6 +108,7 @@ type
       attached, so a touch-only panel has no arrow stuck on screen. }
     IsMouse: Boolean;
     HasPropDirect: Boolean;
+    HasMouseBtn: Boolean;
     { MultiTouch: the device reports ABS_MT_POSITION_X/Y; UsesSlotTracking:
       protocol B with ABS_MT_TRACKING_ID; TouchCapable: this device is
       driven through the touch state machine instead of the plain ABS
@@ -260,6 +261,7 @@ begin
   MTMaxY := 0;
   HasBtnTouch := False;
   IsMouse := False;
+  HasMouseBtn := False;
   HasPropDirect := False;
   MultiTouch := False;
   UsesSlotTracking := False;
@@ -333,20 +335,26 @@ begin
   MultiTouch := HasMTPosX and HasMTPosY;
   UsesSlotTracking := MultiTouch and
     DRMInputEvdevHasBit(Fd, EV_ABS, ABS_MT_TRACKING_ID);
+  HasMouseBtn :=
+    DRMInputEvdevHasBit(Fd, EV_KEY, BTN_LEFT) or
+    DRMInputEvdevHasBit(Fd, EV_KEY, BTN_RIGHT) or
+    DRMInputEvdevHasBit(Fd, EV_KEY, BTN_MIDDLE);
   TouchCapable := MultiTouch or HasBtnTouch;
   { Mouse-class device: relative pointer (USB mouse, touchpad) or an
-    absolute pointer that is not a touch panel (e.g. VMMouse).  Excluded:
+    absolute pointer that is not a touch panel (e.g. VMMouse).  Must
+    advertise at least one mouse button: HDMI-CEC receivers (vc4-hdmi)
+    declare REL_X/REL_Y without any BTN_MOUSE key and must not count as
+    a mouse.  Excluded as well:
     (a) TouchCapable devices (BTN_TOUCH / MT axes), and
     (b) INPUT_PROP_DIRECT devices (kernel-declared direct-input panels)
         even when the driver also advertises BTN_LEFT or REL_X/Y for
         legacy pointer emulation.  Touchpads set INPUT_PROP_POINTER
         instead, so they still count as mouse devices. }
   IsMouse :=
-    (not HasPropDirect) and (not TouchCapable) and
+    (not HasPropDirect) and (not TouchCapable) and HasMouseBtn and
     ((DRMInputEvdevHasBit(Fd, EV_REL, REL_X) and
       DRMInputEvdevHasBit(Fd, EV_REL, REL_Y))
-     or (HasAbsX and HasAbsY and
-         DRMInputEvdevHasBit(Fd, EV_KEY, BTN_LEFT)));
+     or (HasAbsX and HasAbsY));
   if TouchCapable then
     WriteLn(StdErr, 'DRM input: touch device ', Path, ' MT=', MultiTouch,
       ' slotTracking=', UsesSlotTracking, ' btnTouch=', HasBtnTouch,
@@ -355,7 +363,11 @@ begin
   else if IsMouse then
     WriteLn(StdErr, 'DRM input: mouse device ', Path)
   else if HasPropDirect then
-    WriteLn(StdErr, 'DRM input: direct-input device (no cursor) ', Path);
+    WriteLn(StdErr, 'DRM input: direct-input device (no cursor) ', Path)
+  else if (not HasMouseBtn) and
+    DRMInputEvdevHasBit(Fd, EV_REL, REL_X) and
+    DRMInputEvdevHasBit(Fd, EV_REL, REL_Y) then
+    WriteLn(StdErr, 'DRM input: relative device without mouse button (ignored) ', Path);
 end;
 
 constructor TDRMInputDevice.Create(const APath: string; AFd: cint);
