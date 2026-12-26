@@ -48,6 +48,13 @@ const
 
   SYN_REPORT = $00;
 
+  { EVIOCGPROP(len) = _IOR('E', 0x09, len): input device properties.
+    INPUT_PROP_DIRECT marks direct-input panels (touchscreens, digitizers)
+    whose coordinates map to the screen; such a device must never enable
+    a software cursor even if it also advertises BTN_LEFT or REL_X/Y. }
+  INPUT_PROP_DIRECT = $01;
+  EVIOCGPROP_NR = $09;
+
   { Maximum simultaneous contacts tracked for a touchscreen.  Kernel
     touchscreens use up to 10; 16 leaves headroom without growing the
     per-device state noticeably. }
@@ -100,6 +107,7 @@ type
       touchscreen.  The software cursor is only drawn while one of these is
       attached, so a touch-only panel has no arrow stuck on screen. }
     IsMouse: Boolean;
+    HasPropDirect: Boolean;
     { MultiTouch: the device reports ABS_MT_POSITION_X/Y; UsesSlotTracking:
       protocol B with ABS_MT_TRACKING_ID; TouchCapable: this device is
       driven through the touch state machine instead of the plain ABS
@@ -212,7 +220,7 @@ end;
   a real touchscreen from a plain absolute pointer (e.g. VMware's VMMouse):
   only devices advertising BTN_TOUCH or ABS_MT_POSITION_* take the touch
   path. }
-function DRMInputEvdevHasBit(Fd: cint; EvType, Bit: LongWord): Boolean;
+function DRMInputEvdevHasBitNr(Fd: cint; Nr, Bit: LongWord): Boolean;
 var
   Bits: array[0..63] of Byte;
   Req: cuint32;
@@ -223,10 +231,15 @@ begin
   if (Bit shr 3) >= SizeOf(Bits) then Exit;
   FillChar(Bits, SizeOf(Bits), 0);
   Req := cuint32($80000000) or cuint32(SizeOf(Bits) shl 16) or
-         (cuint32(Ord('E')) shl 8) or cuint32($20 + EvType);
+         (cuint32(Ord('E')) shl 8) or Nr;
   N := DRMInputIoctl(Fd, Req, @Bits);
   if N < 0 then Exit;
   Result := (Bits[Bit shr 3] and (1 shl (Bit and 7))) <> 0;
+end;
+
+function DRMInputEvdevHasBit(Fd: cint; EvType, Bit: LongWord): Boolean; inline;
+begin
+  Result := DRMInputEvdevHasBitNr(Fd, $20 + EvType, Bit);
 end;
 
 procedure TDRMInputDevice.ReadAbsInfo;
@@ -247,6 +260,7 @@ begin
   MTMaxY := 0;
   HasBtnTouch := False;
   IsMouse := False;
+  HasPropDirect := False;
   MultiTouch := False;
   UsesSlotTracking := False;
   TouchCapable := False;
@@ -315,25 +329,33 @@ begin
       HasMTPosY := False;
   end;
   HasBtnTouch := DRMInputEvdevHasBit(Fd, EV_KEY, BTN_TOUCH);
+  HasPropDirect := DRMInputEvdevHasBitNr(Fd, EVIOCGPROP_NR, INPUT_PROP_DIRECT);
   MultiTouch := HasMTPosX and HasMTPosY;
   UsesSlotTracking := MultiTouch and
     DRMInputEvdevHasBit(Fd, EV_ABS, ABS_MT_TRACKING_ID);
-  TouchCapable := MultiTouch or (HasAbsX and HasAbsY and HasBtnTouch);
+  TouchCapable := MultiTouch or HasBtnTouch;
   { Mouse-class device: relative pointer (USB mouse, touchpad) or an
-    absolute pointer that is not a touch panel (e.g. VMMouse).  A panel
-    that also advertises BTN_TOUCH/MT axes is TouchCapable and excluded,
-    so the touchscreen itself never keeps the cursor visible. }
+    absolute pointer that is not a touch panel (e.g. VMMouse).  Excluded:
+    (a) TouchCapable devices (BTN_TOUCH / MT axes), and
+    (b) INPUT_PROP_DIRECT devices (kernel-declared direct-input panels)
+        even when the driver also advertises BTN_LEFT or REL_X/Y for
+        legacy pointer emulation.  Touchpads set INPUT_PROP_POINTER
+        instead, so they still count as mouse devices. }
   IsMouse :=
-    (DRMInputEvdevHasBit(Fd, EV_REL, REL_X) and
-     DRMInputEvdevHasBit(Fd, EV_REL, REL_Y))
-    or (HasAbsX and HasAbsY and (not TouchCapable) and
-        DRMInputEvdevHasBit(Fd, EV_KEY, BTN_LEFT));
+    (not HasPropDirect) and (not TouchCapable) and
+    ((DRMInputEvdevHasBit(Fd, EV_REL, REL_X) and
+      DRMInputEvdevHasBit(Fd, EV_REL, REL_Y))
+     or (HasAbsX and HasAbsY and
+         DRMInputEvdevHasBit(Fd, EV_KEY, BTN_LEFT)));
   if TouchCapable then
     WriteLn(StdErr, 'DRM input: touch device ', Path, ' MT=', MultiTouch,
       ' slotTracking=', UsesSlotTracking, ' btnTouch=', HasBtnTouch,
+      ' direct=', HasPropDirect,
       ' MT=', MTMinX, '..', MTMaxX, 'x', MTMinY, '..', MTMaxY)
   else if IsMouse then
-    WriteLn(StdErr, 'DRM input: mouse device ', Path);
+    WriteLn(StdErr, 'DRM input: mouse device ', Path)
+  else if HasPropDirect then
+    WriteLn(StdErr, 'DRM input: direct-input device (no cursor) ', Path);
 end;
 
 constructor TDRMInputDevice.Create(const APath: string; AFd: cint);
