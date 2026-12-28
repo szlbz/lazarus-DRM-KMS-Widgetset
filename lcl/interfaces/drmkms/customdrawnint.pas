@@ -143,6 +143,16 @@ type
       otherwise closing a dialog also clicks the button behind it. }
     FPressedWI:       TDRMWindowInfo;
     FNeedRepaint:     Boolean;
+    { Clean composited frame without the software cursor and the state
+      needed for the cursor-only fast path: a plain mouse move repaints
+      just the old/new cursor boxes instead of composing and copying the
+      whole framebuffer. }
+    FCleanRawImage:    TRawImage;
+    FCleanScreen:      TLazIntfImage;
+    FCleanScreenValid: Boolean;
+    FCursorOnlyRepaint: Boolean;
+    FDrawnCursorX:     LongInt;
+    FDrawnCursorY:     LongInt;
     { Whether a mouse-class evdev device is currently attached.  The
       software cursor is only composed while this is True; touch-only
       panels therefore show no arrow, and hot-plugging a mouse turns it on. }
@@ -184,6 +194,7 @@ type
     function  DRPopupWindowAt(X, Y: LongInt): TDRMWindowInfo;
     procedure DRClosePopups;
     procedure DRComposeAndPresent;
+    function  DRPresentCursorMove: Boolean;
     function  DRFindFormWindowInfo(LCLCtrl: TWinControl): TDRMWindowInfo;
     function  DRWindowAt(X, Y: LongInt): TDRMWindowInfo;
     function  DRResizeEdgesAt(WI: TDRMWindowInfo; X, Y: LongInt): LongWord;
@@ -343,10 +354,15 @@ function CDWLFindAsciiFontPath: string;
 function CDWLGetAsciiFont: TFreeTypeFont;
 function CDWLGetAsciiFontFor(APointSize: Integer): TFreeTypeFont;
 function CDWLFontIsCJKFirst(AFont: TFreeTypeFont): Boolean;
+function CDWLFtFontFor(const APath: string; APointSize: Integer): TFreeTypeFont;
+function CDWLDrawTextCached(ADrawer: TIntfFreeTypeDrawer;
+  const S: string; AFont: TFreeTypeFont; X, Y: Single; AColor: TFPColor): Single;
 procedure CDWLDrawTextRuns(ADrawer: TIntfFreeTypeDrawer; X, Y: Single;
   const S: string; AMainFont, AAsciiFont: TFreeTypeFont;
   AColor: TFPColor; ASplitLatin: Boolean);
 function CDWLTextWidth(AFont: TFreeTypeFont; const S: string): Single;
+function CDWLClipToWidth(AFont: TFreeTypeFont; const S: string;
+  AMaxWidth: Single): string;
 function CDWLTextWidthOf(const AFontPath: string; APointSize: Integer;
   const S: string): LongInt;
 function CDWLFontAscentOf(const AFontPath: string; APointSize: Integer): Integer;

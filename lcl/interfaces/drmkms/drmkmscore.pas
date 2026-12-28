@@ -6,8 +6,9 @@ unit drmkmscore;
 { Minimal DRM/KMS output backend for the LCL CustomDrawn drmkms widgetset.
 
   Design goal: zero external library dependencies.  Everything below is
-  plain Linux ioctl + mmap against /dev/dri/cardN.  No libdrm, no EGL,
-  no X11, no Wayland.
+  plain Linux ioctl + mmap against /dev/dri/cardN, with a /dev/fb0
+  (fbdev) fallback when no usable KMS device is present.  No libdrm,
+  no EGL, no X11, no Wayland.
 
   Presentation uses two dumb buffers and legacy SETCRTC to swap the
   front buffer.  SETCRTC is synchronous, so no DRM event/page-flip
@@ -29,6 +30,16 @@ const
   DRM_MODE_DISCONNECTED   = 2;
   { DRM_MODE_TYPE_PREFERRED lives in drm_mode_modeinfo.Type, not Flags. }
   DRM_MODE_PREFERRED      = 1 shl 3;
+
+  { fbdev ioctl numbers are hardcoded in <linux/fb.h> on all Linux arches. }
+  FBIOGET_VSCREENINFO = $4600;
+  { <linux/vt.h>: _IO('T', 0x3A) -- switch the active VT to graphics mode so
+    the kernel console does not draw its blinking cursor or echoed keystrokes
+    over the framebuffer while a full-screen fbdev app is running. }
+  KDSETMODE = $4B3A;
+  KD_TEXT = 0;
+  KD_GRAPHICS = 1;
+  FBIOGET_FSCREENINFO = $4602;
 
   { Syscall numbers come from the FPC RTL, which provides the correct
     values for every supported Linux CPU (native on x86_64, asm-generic
@@ -109,6 +120,36 @@ type
     ClipsPtr: cuint64;
   end;
 
+  { fbdev structures from <linux/fb.h>.  All fields in fb_var_screeninfo
+    are __u32, so it has the same 160-byte layout on 32-bit and 64-bit;
+    fb_fix_screeninfo uses unsigned long, matched by culong under C packing. }
+  TFBBitfield = record
+    Offset, Length, MsbRight: cuint32;
+  end;
+
+  TFBVarScreenInfo = record
+    XRes, YRes, XResVirtual, YResVirtual, XOffset, YOffset: cuint32;
+    BitsPerPixel, Grayscale: cuint32;
+    Red, Green, Blue, Transp: TFBBitfield;
+    NonStd, Activate, Height, Width, AccelFlags: cuint32;
+    PixClock, LeftMargin, RightMargin, UpperMargin, LowerMargin: cuint32;
+    HSyncLen, VSyncLen, Sync, VMode, Rotate, ColorSpace: cuint32;
+    Reserved: array[0..3] of cuint32;
+  end;
+
+  TFBFixScreenInfo = record
+    Id: array[0..15] of AnsiChar;
+    SMemStart: culong;
+    SMemLen: cuint32;
+    FbType, TypeAux, Visual: cuint32;
+    XPanStep, YPanStep, YWrapStep: cuint16;
+    LineLength: cuint32;
+    MMIOStart: culong;
+    MMIOLen, Accel: cuint32;
+    Capabilities: cuint16;
+    Reserved: array[0..1] of cuint16;
+  end;
+
 const
   { Linux _IOC is not spelled the same way on every architecture: asm-generic
     (x86, arm, arm64, riscv, loongarch, s390) uses 2 direction bits at bit 30
@@ -172,9 +213,17 @@ type
     FMapSizes: array[0..1] of PtrUInt;
     FFront: Integer;
     FDirtyFailed: Boolean;
+    FUseFB: Boolean;
+    FFbMap: PByte;
+    FFbMapSize: PtrUInt;
+    FDirectCopy: Boolean;
+    FRedShift, FGreenShift, FBlueShift: LongInt;
+    FVtFd: cint;
     function Ioctl(Request: cuint32; Data: Pointer): Integer;
     function OpenCard: Boolean;
-    procedure CloseCard;
+    function OpenFB: Boolean;
+    procedure CloseDevice;
+    function InitialiseDRI: Boolean;
     function FindMode: Boolean;
     function CreateBuffers: Boolean;
     procedure DestroyBuffers;
@@ -183,13 +232,18 @@ type
     constructor Create;
     destructor Destroy; override;
 
-    { Initialise DRM, pick a connected connector and set its preferred mode.
-      Returns False when no usable KMS device is present. }
+    { Try DRM/KMS first (connected connector + preferred mode); when no KMS
+      device is usable, fall back to the /dev/fb0 framebuffer channel.
+      Returns False only when neither output path is available. }
     function Initialise: Boolean;
 
     { Copy a 32-bit XRGB8888 image into the back buffer and switch to it.
       SrcPitch is the source row stride in bytes. }
     procedure Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
+    { Copy a sub-rectangle of a 32-bit XRGB8888 image into the scanout
+      buffer.  Used by the cursor-only fast path so mouse movement writes
+      only a few kilobytes instead of the entire framebuffer. }
+    procedure PresentRect(Src: PByte; SrcPitch, X, Y, AWidth, AHeight: LongInt);
 
     property Width: LongInt read FWidth;
     property Height: LongInt read FHeight;
@@ -212,11 +266,11 @@ end;
 
 function DRMMMap(Size: PtrUInt; Fd: cint; Offset: cuint64): Pointer;
 begin
-  Result := Pointer(PtrUInt(do_syscall(syscall_nr_mmap,
-    TSysParam(nil), TSysParam(Size),
-    TSysParam(3),  { PROT_READ or PROT_WRITE }
-    TSysParam(1),  { MAP_SHARED }
-    TSysParam(Fd), TSysParam(Offset))));
+  { Use BaseUnix.Fpmmap instead of a raw syscall: arm-linux EABI has no
+    syscall_nr_mmap (only syscall_nr_mmap2 with a 4096-byte page offset),
+    and Fpmmap selects the correct syscall per CPU automatically. }
+  Result := Fpmmap(nil, Size, 3, 1, Fd, off_t(Offset));
+  { 3 = PROT_READ or PROT_WRITE; 1 = MAP_SHARED }
 end;
 
 procedure DRMMUnmap(P: Pointer; Size: PtrUInt);
@@ -255,11 +309,19 @@ begin
   Fd := -1;
   FFront := 0;
   FDirtyFailed := False;
+  FUseFB := False;
+  FFbMap := nil;
+  FFbMapSize := 0;
+  FDirectCopy := False;
+  FRedShift := 16;
+  FGreenShift := 8;
+  FBlueShift := 0;
+  FVtFd := -1;
 end;
 
 destructor TDRMDevice.Destroy;
 begin
-  CloseCard;
+  CloseDevice;
   inherited Destroy;
 end;
 
@@ -308,15 +370,120 @@ begin
   end;
 end;
 
-procedure TDRMDevice.CloseCard;
+procedure TDRMDevice.CloseDevice;
+var
+  WasFB: Boolean;
 begin
   DestroyBuffers;
+  WasFB := FUseFB;
+  if WasFB and (FVtFd >= 0) then
+  begin
+    DRMIoctlCall(FVtFd, KDSETMODE, Pointer(PtrUInt(KD_TEXT)));
+    FpClose(FVtFd);
+    FVtFd := -1;
+  end;
+  if FFbMap <> nil then
+  begin
+    DRMMUnmap(FFbMap, FFbMapSize);
+    FFbMap := nil;
+    FFbMapSize := 0;
+  end;
+  FUseFB := False;
   if Fd >= 0 then
   begin
-    DRMIoctlCall(Fd, DRM_IOCTL_DROPMASTER, nil);
+    if not WasFB then
+      DRMIoctlCall(Fd, DRM_IOCTL_DROPMASTER, nil);
     FpClose(Fd);
     Fd := -1;
   end;
+end;
+
+{ Fallback output channel: /dev/fb0 via fbdev ioctl + mmap.  No mode is
+  set here; fbdev inherits the mode configured by the kernel/firmware.
+  LCL draws 32-bit XRGB8888 (memory bytes B,G,R,X), so any 32bpp RGB
+  layout with 8-bit channels can be served, either by a direct row copy
+  or by a per-pixel channel remap. }
+function TDRMDevice.OpenFB: Boolean;
+var
+  VarInfo: TFBVarScreenInfo;
+  FixInfo: TFBFixScreenInfo;
+begin
+  Result := False;
+  Fd := FpOpen('/dev/fb0', O_RDWR or $80000 { O_CLOEXEC });
+  if Fd < 0 then
+  begin
+    WriteLn(StdErr, 'DRM: /dev/fb0 open failed errno=', fpgeterrno);
+    Exit;
+  end;
+
+  FillChar(VarInfo, SizeOf(VarInfo), 0);
+  if DRMIoctlCall(Fd, FBIOGET_VSCREENINFO, @VarInfo) < 0 then
+  begin
+    WriteLn(StdErr, 'DRM: /dev/fb0 FBIOGET_VSCREENINFO failed errno=', fpgeterrno);
+    CloseDevice;
+    Exit;
+  end;
+  FillChar(FixInfo, SizeOf(FixInfo), 0);
+  if DRMIoctlCall(Fd, FBIOGET_FSCREENINFO, @FixInfo) < 0 then
+  begin
+    WriteLn(StdErr, 'DRM: /dev/fb0 FBIOGET_FSCREENINFO failed errno=', fpgeterrno);
+    CloseDevice;
+    Exit;
+  end;
+
+  if (VarInfo.BitsPerPixel <> 32) or
+     (VarInfo.Red.Length <> 8) or (VarInfo.Green.Length <> 8) or
+     (VarInfo.Blue.Length <> 8) or (VarInfo.Red.MsbRight <> 0) or
+     (VarInfo.Green.MsbRight <> 0) or (VarInfo.Blue.MsbRight <> 0) then
+  begin
+    WriteLn(StdErr, 'DRM: /dev/fb0 unsupported pixel format bpp=',
+      VarInfo.BitsPerPixel, ' r=', VarInfo.Red.Offset, '/', VarInfo.Red.Length,
+      ' g=', VarInfo.Green.Offset, '/', VarInfo.Green.Length,
+      ' b=', VarInfo.Blue.Offset, '/', VarInfo.Blue.Length);
+    CloseDevice;
+    Exit;
+  end;
+
+  FWidth := VarInfo.XRes;
+  FHeight := VarInfo.YRes;
+  FPitch := FixInfo.LineLength;
+  if (FWidth <= 0) or (FHeight <= 0) or (FPitch < FWidth * 4) then
+  begin
+    WriteLn(StdErr, 'DRM: /dev/fb0 invalid geometry ', FWidth, 'x', FHeight,
+      ' pitch=', FPitch);
+    CloseDevice;
+    Exit;
+  end;
+
+  FFbMapSize := PtrUInt(FPitch) * PtrUInt(FHeight);
+  FFbMap := DRMMMap(FFbMapSize, Fd, 0);
+  if (FFbMap = nil) or (PtrUInt(FFbMap) = PtrUInt(-1)) then
+  begin
+    WriteLn(StdErr, 'DRM: /dev/fb0 mmap failed errno=', fpgeterrno);
+    FFbMap := nil;
+    CloseDevice;
+    Exit;
+  end;
+
+  FRedShift := VarInfo.Red.Offset;
+  FGreenShift := VarInfo.Green.Offset;
+  FBlueShift := VarInfo.Blue.Offset;
+  FDirectCopy := (FRedShift = 16) and (FGreenShift = 8) and (FBlueShift = 0);
+  FUseFB := True;
+  FDevicePath := '/dev/fb0';
+  { Hide the kernel console on the active VT: in KD_TEXT mode it keeps
+    painting its blinking cursor and echoed keys onto the shared fb0. }
+  FVtFd := FpOpen('/dev/tty0', O_RDWR or $80000 { O_CLOEXEC });
+  if FVtFd >= 0 then
+    if DRMIoctlCall(FVtFd, KDSETMODE, Pointer(PtrUInt(KD_GRAPHICS))) < 0 then
+    begin
+      FpClose(FVtFd);
+      FVtFd := -1;
+    end;
+  WriteLn(StdErr, 'DRM: using /dev/fb0 (fbdev ', FWidth, 'x', FHeight,
+    ' bpp=', VarInfo.BitsPerPixel,
+    ' rgb=', FRedShift, '/', FGreenShift, '/', FBlueShift, ')');
+  Result := True;
 end;
 
 function TDRMDevice.FindMode: Boolean;
@@ -552,7 +719,7 @@ begin
   end;
 end;
 
-function TDRMDevice.Initialise: Boolean;
+function TDRMDevice.InitialiseDRI: Boolean;
 var
   Crtc: TDRMCrtc;
 begin
@@ -587,29 +754,74 @@ begin
       ' (a display server may still own DRM master)');
 end;
 
-procedure TDRMDevice.Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
+function TDRMDevice.Initialise: Boolean;
+begin
+  Result := InitialiseDRI;
+  if Result then Exit;
+  { Release any partially opened /dev/dri/cardN before falling back. }
+  CloseDevice;
+  Result := OpenFB;
+end;
+
+procedure TDRMDevice.PresentRect(Src: PByte; SrcPitch, X, Y,
+  AWidth, AHeight: LongInt);
 var
   Dest, Source: PByte;
-  CopyBytes, Y: LongInt;
-  Dirty: TDRMDirtyFB;
+  CopyBytes, Row, Col: LongInt;
+  Pixel: cuint32;
 begin
+  if (Src = nil) or (FPitch <= 0) then Exit;
+  if (X < 0) or (Y < 0) or (AWidth <= 0) or (AHeight <= 0) then Exit;
+  if (X >= FWidth) or (Y >= FHeight) then Exit;
+  if X + AWidth > FWidth then AWidth := FWidth - X;
+  if Y + AHeight > FHeight then AHeight := FHeight - Y;
+  CopyBytes := AWidth * 4;
+  if CopyBytes > FPitch - X * 4 then CopyBytes := FPitch - X * 4;
+  if CopyBytes > SrcPitch - X * 4 then CopyBytes := SrcPitch - X * 4;
+  if CopyBytes <= 0 then Exit;
+
+  if FUseFB then
+  begin
+    { Write straight into the mmap'd /dev/fb0 framebuffer. }
+    if FFbMap = nil then Exit;
+    for Row := 0 to AHeight - 1 do
+    begin
+      Dest := FFbMap + PtrUInt(Y + Row) * PtrUInt(FPitch) + PtrUInt(X * 4);
+      Source := Src + PtrUInt(Y + Row) * PtrUInt(SrcPitch) + PtrUInt(X * 4);
+      if FDirectCopy then
+        Move(Source^, Dest^, CopyBytes)
+      else
+        for Col := 0 to (CopyBytes div 4) - 1 do
+        begin
+          Pixel := PCuint32(Source + PtrUInt(Col) * 4)^;
+          PCuint32(Dest + PtrUInt(Col) * 4)^ :=
+            (((Pixel shr 16) and $FF) shl FRedShift) or
+            (((Pixel shr 8) and $FF) shl FGreenShift) or
+            ((Pixel and $FF) shl FBlueShift);
+        end;
+    end;
+    Exit;
+  end;
+
   { Write straight into the framebuffer that SETCRTC is scanning out.
     Some drivers (vmwgfx included) reject a ModeValid=0 SETCRTC used as a
     page flip with EINVAL, so double buffering via SETCRTC is not portable.
     Direct front-buffer writes are slower but work everywhere. }
-  if (Src = nil) or (FFbIds[0] = 0) then Exit;
-  if FMaps[0] = nil then Exit;
-  if FPitch <= 0 then Exit;
-  CopyBytes := AWidth * 4;
-  if CopyBytes > FPitch then CopyBytes := FPitch;
-  if CopyBytes > SrcPitch then CopyBytes := SrcPitch;
-  if AHeight > FHeight then AHeight := FHeight;
-  for Y := 0 to AHeight - 1 do
+  if (FFbIds[0] = 0) or (FMaps[0] = nil) then Exit;
+  for Row := 0 to AHeight - 1 do
   begin
-    Dest := FMaps[0] + PtrUInt(Y) * PtrUInt(FPitch);
-    Source := Src + PtrUInt(Y) * PtrUInt(SrcPitch);
+    Dest := FMaps[0] + PtrUInt(Y + Row) * PtrUInt(FPitch) + PtrUInt(X * 4);
+    Source := Src + PtrUInt(Y + Row) * PtrUInt(SrcPitch) + PtrUInt(X * 4);
     Move(Source^, Dest^, CopyBytes);
   end;
+end;
+
+procedure TDRMDevice.Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
+var
+  Dirty: TDRMDirtyFB;
+begin
+  PresentRect(Src, SrcPitch, 0, 0, AWidth, AHeight);
+  if FUseFB then Exit;
 
   { A CPU memcpy into a dumb buffer is not enough on drivers that track
     dirty state (vmwgfx in particular): without DIRTYFB the scanout keeps

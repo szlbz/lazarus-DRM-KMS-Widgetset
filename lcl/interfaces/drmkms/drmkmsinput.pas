@@ -142,6 +142,7 @@ type
     procedure Add(Kind: TDRMInputKind; Code: LongWord; Value: LongInt;
       AHasXY: Boolean = False; AX: LongInt = 0; AY: LongInt = 0);
     function Get(out E: TDRMInputEvent): Boolean;
+    function NextIsPointerRel: Boolean;
     function Count: Integer;
   end;
 
@@ -152,6 +153,11 @@ var
   DRMInputLastScan: QWord = 0;
   DRMPointerX: LongInt = 0;
   DRMPointerY: LongInt = 0;
+  { Raw evdev REL counts are 1:1 with pixels, which feels about half as fast
+    as a desktop Xorg pointer that applies acceleration.  Scale pointer
+    movement by DRMMouseScale (DRMKMS_MOUSE_SCALE, default 2, 1..8); wheel
+    events are never scaled. }
+  DRMMouseScale: LongInt = 2;
   DRMDebugFirstRel: Boolean = False;
   DRMDebugFirstBtn: Boolean = False;
   { DRMKMS_INPUT_LOG=1 traces every key event as it leaves the kernel, which
@@ -427,6 +433,14 @@ begin
   if FHead >= Length(FItems) then Clear;
 end;
 
+function TDRMInputQueue.NextIsPointerRel: Boolean;
+begin
+  Result := (FHead < Length(FItems)) and
+    (FItems[FHead].Kind = ikRel) and
+    (FItems[FHead].Code <> REL_WHEEL) and
+    (FItems[FHead].Code <> REL_HWHEEL);
+end;
+
 function TDRMInputQueue.Count: Integer;
 begin
   Result := Length(FItems) - FHead;
@@ -440,6 +454,9 @@ var
 begin
   DRMInputFinalise;
   DRMDebugKeys := GetEnvironmentVariable('DRMKMS_INPUT_LOG') <> '';
+  DRMMouseScale := StrToIntDef(GetEnvironmentVariable('DRMKMS_MOUSE_SCALE'), 2);
+  if DRMMouseScale < 1 then DRMMouseScale := 1;
+  if DRMMouseScale > 8 then DRMMouseScale := 8;
   DRMInputDevices := TFPList.Create;
   DRMInputQueue := TDRMInputQueue.Create;
   DRMScreenWidth := AScreenWidth;
@@ -704,10 +721,13 @@ begin
               DRMInputQueue.Add(ikKey, E.Code, E.Value);
           EV_REL:
             begin
-              DRMInputQueue.Add(ikRel, E.Code, E.Value);
+              Scaled := E.Value;
+              if (E.Code = REL_X) or (E.Code = REL_Y) then
+                Scaled := Scaled * DRMMouseScale;
+              DRMInputQueue.Add(ikRel, E.Code, Scaled);
               case E.Code of
-                REL_X: Inc(DRMPointerX, E.Value);
-                REL_Y: Inc(DRMPointerY, E.Value);
+                REL_X: Inc(DRMPointerX, Scaled);
+                REL_Y: Inc(DRMPointerY, Scaled);
               end;
             end;
           EV_ABS:

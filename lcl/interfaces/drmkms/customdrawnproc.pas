@@ -210,6 +210,10 @@ function FindScrollBars(AHandle: HWND): TCDScrollBars;
   optimization must be bypassed so those images are rebuilt too. }
 var
   CDForceDrawAllControlBackgrounds: Boolean = False;
+  { Non-empty only during a dirty-rect repaint pass (RenderFormDirty).
+    RenderWinControl skips controls whose clipped bounds miss every rectangle
+    and blits only the dirty intersections, so a single tree walk suffices. }
+  CDRenderDirtyRects: array of TRect = nil;
 
 // Routines for form managing (both native and non-native)
 
@@ -248,6 +252,11 @@ procedure RenderWinControlAndChildren(var AImage: TLazIntfImage;
   const AParentClip: TRect);
 procedure RenderForm(var AImage: TLazIntfImage;
   var ACanvas: TLazCanvas; AForm: TCustomForm);
+{ Repaint only the given rectangles instead of blitting every control on the
+  form.  Used by the DRM/KMS backend for small timer/hover invalidations. }
+procedure RenderFormDirty(var AImage: TLazIntfImage;
+  var ACanvas: TLazCanvas; AForm: TCustomForm;
+  const ADirtyRects: array of TRect);
 { Marks every control image in the widgetset tree as needing a rebuild.
   The tree mirrors what RenderForm walks, so it also reaches controls nested
   in page controls, which the LCL-side TWinControl walk misses (their parent
@@ -642,6 +651,33 @@ begin
   if Result < 8 then Result := 8;
 end;
 
+{ Fill a control's cached BGRA32 image with a solid colour in one tight pass.
+  Used for the TPanel/TabSheet background instead of TLazCanvas.Rectangle,
+  which walks the brush through the FPU per pixel and cost ~6 ms for a full
+  800x360 page on ARM32.  Returns False when the image layout is not the
+  packed BGRA32 the widgetset normally allocates, so the caller can fall
+  back to the canvas path. }
+function CDFastFillControlImage(AImage: TLazIntfImage; AColor: TColor): Boolean;
+var
+  D: TRawImageDescription;
+  V: LongWord;
+  Y: Integer;
+begin
+  Result := False;
+  if (AImage = nil) or (AImage.Width <= 0) or (AImage.Height <= 0) then Exit;
+  D := AImage.DataDescription;
+  if not ((D.BitsPerPixel = 32) and (D.Format = ricfRGBA) and
+          (D.RedShift = 16) and (D.GreenShift = 8) and (D.BlueShift = 0) and
+          (D.AlphaPrec = 8)) then
+    Exit;
+  V := ((LongWord(AColor) shr 16) and $FF) or
+       (((LongWord(AColor) shr 8) and $FF) shl 8) or
+       ((LongWord(AColor) and $FF) shl 16) or $FF000000;
+  for Y := 0 to AImage.Height - 1 do
+    FillDWord(PLongWord(AImage.GetDataLineStart(Y))^, AImage.Width, V);
+  Result := True;
+end;
+
 function RenderWinControl(var AImage: TLazIntfImage; var ACanvas: TLazCanvas;
   ACDWinControl: TCDWinControl; ACDForm: TCDForm;
   const AParentClip: TRect): Boolean;
@@ -663,6 +699,8 @@ var
   lCaptionFont: TFont;
   lClipRect, lParentClipRect: TRect;
   lBlitDest: TRect;
+  K: Integer;
+  DirtyHit: Boolean;
 begin
   Result := False;
 
@@ -721,6 +759,23 @@ begin
       ACanvas.RestoreState(-1);
       Exit(False);
     end;
+  { Dirty-rect pass: skip the whole subtree when none of the dirty rectangles
+    touch this control's clipped bounds. }
+  if Length(CDRenderDirtyRects) > 0 then
+  begin
+    DirtyHit := False;
+    for K := 0 to High(CDRenderDirtyRects) do
+      if IntersectRect(lBlitDest, lClipRect, CDRenderDirtyRects[K]) then
+      begin
+        DirtyHit := True;
+        Break;
+      end;
+    if not DirtyHit then
+    begin
+      ACanvas.RestoreState(-1);
+      Exit(False);
+    end;
+  end;
   lRegion := TLazRegionWithChilds.Create;
   lRegion.SetAsSimpleRectRegion(lClipRect);
   ACanvas.ClipRegion := lRegion;
@@ -737,8 +792,10 @@ begin
        lWinControl.Width, lWinControl.Height]));
   {$endif}
 
-  if (ACDWinControl.InvalidateCount > 0) and lDrawControl then
+  if ACDWinControl.InvalidateCount > 0 then
   begin
+    if lDrawControl then
+    begin
     ACDWinControl.UpdateImageAndCanvas();
     lControlCanvas := ACDWinControl.ControlCanvas;
     { The control canvas is reused across paints and keeps whatever window
@@ -757,11 +814,15 @@ begin
     begin
       // Erase the background of TPanel controls, since it can draw it's own border, but fails to draw it's own background
       // and also erase the background for TTabSheet (children of TPageControl) and TCustomPage (children of TNotebook)
-      lControlCanvas.SaveState;
-      lControlCanvas.Brush.FPColor := TColorToFPColor(lWinControl.GetRGBColorResolvingParent());
-      lControlCanvas.Pen.FPColor := lControlCanvas.Brush.FPColor;
-      lControlCanvas.Rectangle(Bounds(0, 0, lWinControl.Width, lWinControl.Height));
-      lControlCanvas.RestoreState(-1);
+      if not CDFastFillControlImage(ACDWinControl.ControlImage,
+        lWinControl.GetRGBColorResolvingParent()) then
+      begin
+        lControlCanvas.SaveState;
+        lControlCanvas.Brush.FPColor := TColorToFPColor(lWinControl.GetRGBColorResolvingParent());
+        lControlCanvas.Pen.FPColor := lControlCanvas.Brush.FPColor;
+        lControlCanvas.Rectangle(Bounds(0, 0, lWinControl.Width, lWinControl.Height));
+        lControlCanvas.RestoreState(-1);
+      end;
     end;
 
     // Send the drawing message
@@ -814,6 +875,13 @@ begin
       end;
     end;
 
+    end;
+    { A control that is completely covered by a child has lDrawControl
+      false: nothing is painted or blitted for it, but its pending
+      invalidation must still be cleared.  Leaving the count set kept the
+      control in every subsequent dirty-rect collection, so the whole active
+      page was repainted and re-blitted on every timer tick. }
+    ACDWinControl.InvalidateCount := 0;
   end;
 
   // Here we actually blit the control to the form canvas
@@ -826,7 +894,19 @@ begin
       the control that survives the clip rectangle. }
     lBlitDest := Bounds(lBaseWindowOrg.X, lBaseWindowOrg.Y - ACDForm.ScrollY,
       lWinControl.Width, lWinControl.Height);
-    if IntersectRect(lBlitDest, lBlitDest, lClipRect) then
+    if Length(CDRenderDirtyRects) > 0 then
+    begin
+      for K := 0 to High(CDRenderDirtyRects) do
+        if IntersectRect(lBlitDest, lClipRect, CDRenderDirtyRects[K]) then
+          ACanvas.CanvasCopyRect(ACDWinControl.ControlCanvas,
+            lBlitDest.Left - lBaseWindowOrg.X,
+            lBlitDest.Top - (lBaseWindowOrg.Y - ACDForm.ScrollY),
+            lBlitDest.Left - lBaseWindowOrg.X,
+            lBlitDest.Top - (lBaseWindowOrg.Y - ACDForm.ScrollY),
+            lBlitDest.Right - lBlitDest.Left,
+            lBlitDest.Bottom - lBlitDest.Top);
+    end
+    else if IntersectRect(lBlitDest, lBlitDest, lClipRect) then
       ACanvas.CanvasCopyRect(ACDWinControl.ControlCanvas,
         lBlitDest.Left - lBaseWindowOrg.X,
         lBlitDest.Top - (lBaseWindowOrg.Y - ACDForm.ScrollY),
@@ -835,7 +915,6 @@ begin
         lBlitDest.Right - lBlitDest.Left,
         lBlitDest.Bottom - lBlitDest.Top);
   end;
-
   { Group captions straddle the frame line -- half of the text height above
     the line, half below, the way GTK and Win32 draw them. The upper half
     falls outside the control rect, and the control canvas is only
@@ -1077,6 +1156,60 @@ begin
   // Now paint all child win controls
   RenderChildWinControls(AImage, ACanvas, GetCDWinControlList(AForm), lWindowHandle,
     Rect(0, 0, AImage.Width, AImage.Height));
+end;
+
+{ Repaint only the rectangles whose controls were invalidated.  RenderForm
+  blits every control's cached image on every pass, which costs ~150-330 ms
+  per frame for a 40-control form on ARM even when a single label changed.
+  Here each dirty rect is erased with the form background and the child
+  control walk is clipped to it, so controls outside the dirty rects are
+  never blitted (RenderWinControl intersects its blit with the clip).
+  Used only for forms without their own OnPaint handler. }
+procedure RenderFormDirty(var AImage: TLazIntfImage; var ACanvas: TLazCanvas;
+  AForm: TCustomForm; const ADirtyRects: array of TRect);
+var
+  lWindowHandle: TCDForm;
+  lColor: TColor;
+  R: TRect;
+  I: Integer;
+begin
+  lWindowHandle := TCDForm(AForm.Handle);
+  ACanvas.Clipping := False;
+  ACanvas.BaseWindowOrg := Point(0, 0);
+  ACanvas.WindowOrg := Point(0, 0);
+  lColor := AForm.Color;
+  if (lColor <> clForm) and (lColor <> clDefault) then
+    lColor := ColorToRGB(lColor)
+  else
+    lColor := ColorToRGB(clForm);
+  { Erase every dirty rect first, then repaint controls.  Interleaving erase
+    and paint would let a later large rect (e.g. a tab sheet) wipe controls
+    already painted for an earlier small rect. }
+  for I := 0 to High(ADirtyRects) do
+  begin
+    R := ADirtyRects[I];
+    if IsRectEmpty(R) then Continue;
+    ACanvas.SaveState;
+    ACanvas.ResetCanvasState;
+    ACanvas.Brush.FPColor := TColorToFPColor(lColor);
+    ACanvas.Pen.FPColor := TColorToFPColor(lColor);
+    ACanvas.Rectangle(R.Left, R.Top, R.Right, R.Bottom);
+    ACanvas.RestoreState(-1);
+  end;
+  SetLength(CDRenderDirtyRects, Length(ADirtyRects));
+  for I := 0 to High(ADirtyRects) do
+    CDRenderDirtyRects[I] := ADirtyRects[I];
+  try
+    ACanvas.BaseWindowOrg := Point(0, - lWindowHandle.ScrollY div 2);
+    ACanvas.WindowOrg := Point(0, 0);
+    RenderChildWinControls(AImage, ACanvas, GetCDWinControlList(AForm),
+      lWindowHandle, Rect(0, 0, AImage.Width, AImage.Height));
+  finally
+    SetLength(CDRenderDirtyRects, 0);
+  end;
+  ACanvas.Clipping := False;
+  ACanvas.BaseWindowOrg := Point(0, 0);
+  ACanvas.WindowOrg := Point(0, 0);
 end;
 
 function FindControlWhichReceivedEvent(AForm: TCustomForm;

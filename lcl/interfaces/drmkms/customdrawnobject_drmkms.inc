@@ -4,6 +4,15 @@
   See docs/04-Source-Provenance-and-Acknowledgment.md. }
 { DRM/KMS backend: event loop, input dispatch, window composition. }
 
+var
+  DRMSuppressFullUntil: QWord = 0;
+
+const
+  { A full RenderForm + screen compose costs ~120 ms on slow ARM CPUs.
+    Hold off repeat full passes briefly so pointer motion always uses the
+    sub-millisecond cursor path; PendingDraw stays queued for the next pass. }
+  CURSOR_PRIORITY_MS = 200;
+
 { ------------------------------------------------------------------
   Keyboard translation.  evdev codes are the same ones Wayland ships
   in wl_keyboard.key, so the table is intentionally shared with that
@@ -360,18 +369,37 @@ var
   Ch: Char;
   Shifted: Boolean;
   NIdx: Integer;
+  AllowCursorOnly, SawRel: Boolean;
 
 begin
   if (DRMInputQueue = nil) or (DRM = nil) then Exit;
+  AllowCursorOnly := True;
+  SawRel := False;
   while DRMInputQueue.Get(E) do
   begin
+    if E.Kind = ikRel then
+      SawRel := True
+    else
+    begin
+      AllowCursorOnly := False;
+      DRMSuppressFullUntil := 0;
+    end;
     case E.Kind of
       ikRel:
         begin
+          { DRMPointerX/Y already accumulates every REL_X/REL_Y as the
+            evdev batch is read.  Collapsing a run of pointer-relative
+            events into its last one avoids invoking LCL's
+            CallbackMouseMove once per raw mouse count while keeping the
+            final pointer position exact.  Wheel events are never folded. }
+          if ((E.Code = REL_X) or (E.Code = REL_Y)) and
+             DRMInputQueue.NextIsPointerRel then
+            Continue;
           { The wheel arrives as EV_REL too, but it is not a pointer move:
             feeding it to the code below would only repaint the cursor. }
           if (E.Code = REL_WHEEL) or (E.Code = REL_HWHEEL) then
           begin
+            AllowCursorOnly := False;
             DRHandleMouseWheel(E.Code, E.Value);
             Continue;
           end;
@@ -380,6 +408,7 @@ begin
           FPointerY := DRMPointerY;
           if FSoftDragActive then
           begin
+            AllowCursorOnly := False;
             FSoftPanelX := FPointerX - FSoftDragOffsetX;
             FSoftPanelY := FPointerY - FSoftDragOffsetY;
             FSoftPanelMoved := True;
@@ -393,6 +422,7 @@ begin
               FSoftToggleDragActive := True;
           if FSoftToggleDragActive then
           begin
+            AllowCursorOnly := False;
             FSoftToggleX := FPointerX - FSoftToggleDragOffsetX;
             FSoftToggleY := FPointerY - FSoftToggleDragOffsetY;
             FSoftToggleMoved := True;
@@ -415,6 +445,8 @@ begin
             FDragWI.Top := FPointerY - FDragOffsetY + FDragWI.DecorHeight;
             DRClampWindowToScreen(FDragWI);
             FNeedRepaint := True;
+            AllowCursorOnly := False;
+            FCursorOnlyRepaint := False;
             Exit;
           end;
           if Hit <> nil then
@@ -427,6 +459,7 @@ begin
             begin
               Hit.HoverMenuIndex := NIdx;
               FNeedRepaint := True;
+              AllowCursorOnly := False;
             end;
             CallbackMouseMove(Hit, FPointerX - Hit.Left,
               FPointerY - Hit.Top - Hit.MenuHeight, DRCurrentShiftState);
@@ -447,6 +480,7 @@ begin
           FPointerY := DRMPointerY;
           if FSoftDragActive then
           begin
+            AllowCursorOnly := False;
             FSoftPanelX := FPointerX - FSoftDragOffsetX;
             FSoftPanelY := FPointerY - FSoftDragOffsetY;
             FSoftPanelMoved := True;
@@ -460,6 +494,7 @@ begin
               FSoftToggleDragActive := True;
           if FSoftToggleDragActive then
           begin
+            AllowCursorOnly := False;
             FSoftToggleX := FPointerX - FSoftToggleDragOffsetX;
             FSoftToggleY := FPointerY - FSoftToggleDragOffsetY;
             FSoftToggleMoved := True;
@@ -489,6 +524,7 @@ begin
             begin
               Hit.HoverMenuIndex := NIdx;
               FNeedRepaint := True;
+              AllowCursorOnly := False;
             end;
             CallbackMouseMove(Hit, FPointerX - Hit.Left,
               FPointerY - Hit.Top - Hit.MenuHeight, DRCurrentShiftState);
@@ -585,6 +621,7 @@ begin
         end;
     end;
   end;
+  FCursorOnlyRepaint := AllowCursorOnly and SawRel and FNeedRepaint;
 end;
 
 function TCDWidgetSet.DRSendWheelMsg(ATarget: TControl; X, Y, Delta: Integer;
@@ -2566,6 +2603,21 @@ begin
     the candidate window remains readable. }
   DRDrawSoftKeyboard;
 
+  { Snapshot the composed frame before the software cursor is added.  A
+    plain mouse move restores from this snapshot and redraws only the arrow,
+    instead of recomposing and copying the whole framebuffer. }
+  if (FCleanScreen <> nil) and (FCleanScreen.Width = ScreenImage.Width) and
+     (FCleanScreen.Height = ScreenImage.Height) and (ScreenImage.Height > 1) then
+  begin
+    for Y := 0 to ScreenImage.Height - 1 do
+      Move(PByte(ScreenImage.GetDataLineStart(Y))^,
+        PByte(FCleanScreen.GetDataLineStart(Y))^,
+        PtrUInt(ScreenImage.Width) * 4);
+    FCleanScreenValid := True;
+  end
+  else
+    FCleanScreenValid := False;
+
   { Software cursor: standard arrow pointer, hot spot on its tip.  Drawn
     last so it is never covered by window chrome.  Only shown while a
     mouse-class device is attached: touch-only panels get no arrow. }
@@ -2606,15 +2658,187 @@ begin
 
   DRM.Present(PByte(ScreenImage.GetDataLineStart(0)),
     DRM.Width * 4, DRM.Width, DRM.Height);
+  FDrawnCursorX := FPointerX;
+  FDrawnCursorY := FPointerY;
+  FCursorOnlyRepaint := False;
+end;
+
+{ Fast path for pointer movement: restore the old cursor box from the clean
+  snapshot, draw the arrow at the new position, and write back only the
+  bounding box of the old and new cursor rectangles. }
+function TCDWidgetSet.DRPresentCursorMove: Boolean;
+const
+  CURSOR_BOX = 20;
+var
+  OldX, OldY, NewX, NewY, ULeft, UTop, URight, UBottom,
+  EraseL, EraseR, EraseT, EraseB, Row: LongInt;
+begin
+  Result := False;
+  if (DRM = nil) or (ScreenImage = nil) or (FCleanScreen = nil) or
+     (not FCleanScreenValid) or (not FMousePresent) or DRIMEChinese then
+    Exit;
+  OldX := FDrawnCursorX;
+  OldY := FDrawnCursorY;
+  NewX := FPointerX;
+  NewY := FPointerY;
+  if (OldX < 0) or (OldY < 0) then Exit;
+  if (OldX = NewX) and (OldY = NewY) then Exit;
+
+  { Erase the previous arrow from the composed image. }
+  EraseL := OldX;
+  EraseR := OldX + CURSOR_BOX;
+  EraseT := OldY;
+  EraseB := OldY + CURSOR_BOX;
+  if EraseL < 0 then EraseL := 0;
+  if EraseT < 0 then EraseT := 0;
+  if EraseR > ScreenImage.Width then EraseR := ScreenImage.Width;
+  if EraseB > ScreenImage.Height then EraseB := ScreenImage.Height;
+  if (EraseL < EraseR) and (EraseT < EraseB) then
+    for Row := EraseT to EraseB - 1 do
+      Move(PByte(FCleanScreen.GetDataLineStart(Row) + EraseL * 4)^,
+        PByte(ScreenImage.GetDataLineStart(Row) + EraseL * 4)^,
+        PtrUInt(EraseR - EraseL) * 4);
+
+  DRCursorDrawArrow(ScreenImage, NewX, NewY);
+
+  { When the two boxes overlap, one bounding-box write is cheapest.
+    For a fast jump they are separate: write each box instead of the wide
+    rectangle spanning them. }
+  if (Abs(NewX - OldX) < CURSOR_BOX) and
+     (Abs(NewY - OldY) < CURSOR_BOX) then
+  begin
+    ULeft := OldX;
+    UTop := OldY;
+    URight := OldX + CURSOR_BOX;
+    UBottom := OldY + CURSOR_BOX;
+    if NewX < ULeft then ULeft := NewX;
+    if NewY < UTop then UTop := NewY;
+    if NewX + CURSOR_BOX > URight then URight := NewX + CURSOR_BOX;
+    if NewY + CURSOR_BOX > UBottom then UBottom := NewY + CURSOR_BOX;
+    if ULeft < 0 then ULeft := 0;
+    if UTop < 0 then UTop := 0;
+    if URight > DRM.Width then URight := DRM.Width;
+    if UBottom > DRM.Height then UBottom := DRM.Height;
+    if (ULeft < URight) and (UTop < UBottom) then
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)),
+        DRM.Width * 4, ULeft, UTop, URight - ULeft, UBottom - UTop);
+  end
+  else
+  begin
+    ULeft := OldX;
+    UTop := OldY;
+    URight := OldX + CURSOR_BOX;
+    UBottom := OldY + CURSOR_BOX;
+    if ULeft < 0 then ULeft := 0;
+    if UTop < 0 then UTop := 0;
+    if URight > DRM.Width then URight := DRM.Width;
+    if UBottom > DRM.Height then UBottom := DRM.Height;
+    if (ULeft < URight) and (UTop < UBottom) then
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)),
+        DRM.Width * 4, ULeft, UTop, URight - ULeft, UBottom - UTop);
+    ULeft := NewX;
+    UTop := NewY;
+    URight := NewX + CURSOR_BOX;
+    UBottom := NewY + CURSOR_BOX;
+    if ULeft < 0 then ULeft := 0;
+    if UTop < 0 then UTop := 0;
+    if URight > DRM.Width then URight := DRM.Width;
+    if UBottom > DRM.Height then UBottom := DRM.Height;
+    if (ULeft < URight) and (UTop < UBottom) then
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)),
+        DRM.Width * 4, ULeft, UTop, URight - ULeft, UBottom - UTop);
+  end;
+  FDrawnCursorX := NewX;
+  FDrawnCursorY := NewY;
+  Result := True;
+end;
+
+type
+  TDRDirtyRectArray = array of TRect;
+
+{ Walk the whole widgetset control tree (not just the top-level list) and
+  collect the bounds of every control LCL marked with InvalidateCount > 0.
+  Pre-order keeps parents before children so a later blit never wipes a
+  child that was already painted. }
+procedure DRCollectDirtyRects(ANode: TCDWinControl;
+  var ADirty: TDRDirtyRectArray; var ACount: Integer;
+  AWidth, AHeight: Integer);
+var
+  I: Integer;
+  Child: TCDWinControl;
+  P: TPoint;
+  R: TRect;
+begin
+  if ANode = nil then Exit;
+  if (ANode.InvalidateCount > 0) and (ANode.WinControl <> nil) and
+     ANode.WinControl.Visible then
+  begin
+    P := FindControlPositionRelativeToTheForm(ANode.WinControl);
+    R := Bounds(P.X, P.Y, ANode.WinControl.Width, ANode.WinControl.Height);
+    if IntersectRect(R, R, Rect(0, 0, AWidth, AHeight)) then
+    begin
+      if ACount >= Length(ADirty) then
+        SetLength(ADirty, Max(16, ACount * 2));
+      ADirty[ACount] := R;
+      Inc(ACount);
+    end;
+  end;
+  if ANode.Children <> nil then
+    for I := 0 to ANode.Children.Count - 1 do
+    begin
+      Child := TCDWinControl(ANode.Children[I]);
+      if Child <> nil then
+        DRCollectDirtyRects(Child, ADirty, ACount, AWidth, AHeight);
+    end;
 end;
 
 procedure TCDWidgetSet.DRPaintAllPending;
 var
-  I: Integer;
+  I, J, DirtyCount: Integer;
   WI: TDRMWindowInfo;
-  Any: Boolean;
+  Any, CanFast: Boolean;
+  List: TFPList;
+  CD: TCDWinControl;
+  DirtyRects: TDRDirtyRectArray;
 begin
   if (DRM = nil) or (FWindowList = nil) then Exit;
+  { Cursor-priority window after a full pass: defer queued control repaints
+    (hover / timer invalidation) so continuous pointer movement is never
+    stalled by a ~120 ms RenderForm + compose.  PendingDraw is left intact
+    and serviced by the next full pass.  Any non-REL event clears the window
+    in DRHandleInput so clicks and keystrokes still paint immediately. }
+  if (DRMSuppressFullUntil > 0) and
+     (GetTickCount64 < DRMSuppressFullUntil) and FCursorOnlyRepaint then
+  begin
+    if FNeedRepaint and (DRExtraComposePasses = 0) and DRPresentCursorMove then
+    begin
+      FNeedRepaint := False;
+      FCursorOnlyRepaint := False;
+      Exit;
+    end;
+    FCursorOnlyRepaint := False;
+    Exit;
+  end;
+  if FCursorOnlyRepaint and FNeedRepaint and (DRExtraComposePasses = 0) then
+  begin
+    CanFast := True;
+    for I := 0 to FWindowList.Count - 1 do
+    begin
+      WI := TDRMWindowInfo(FWindowList[I]);
+      if (WI <> nil) and WI.PendingDraw then
+      begin
+        CanFast := False;
+        Break;
+      end;
+    end;
+    if CanFast and DRPresentCursorMove then
+    begin
+      FNeedRepaint := False;
+      FCursorOnlyRepaint := False;
+      Exit;
+    end;
+  end;
+  FCursorOnlyRepaint := False;
   Any := FNeedRepaint;
   for I := 0 to FWindowList.Count - 1 do
   begin
@@ -2627,13 +2851,38 @@ begin
          (WI.LCLForm.Height <= 0) then Continue;
       UpdateControlLazImageAndCanvas(WI.Image, WI.Canvas,
         WI.LCLForm.Width, WI.LCLForm.Height, clfBGRA32);
-      if (WI.Image <> nil) and (WI.Canvas <> nil) then
+      if (WI.Image = nil) or (WI.Canvas = nil) then Continue;
+      { Collect rectangles of controls marked dirty by LCL InvalidateRect.
+        When the form has no OnPaint and no palette rebuild is pending, only
+        those rectangles need repainting; blitting all 40 cached control
+        images on every timer tick is the main cost on ARM. }
+      DirtyCount := 0;
+      SetLength(DirtyRects, 0);
+      if (DRExtraComposePasses = 0) and
+         (not CDForceDrawAllControlBackgrounds) and
+         (WI.LCLForm.OnPaint = nil) then
+      begin
+        List := GetCDWinControlList(WI.LCLForm);
+        if List <> nil then
+          for J := 0 to List.Count - 1 do
+          begin
+            CD := TCDWinControl(List[J]);
+            if CD <> nil then
+              DRCollectDirtyRects(CD, DirtyRects, DirtyCount,
+                WI.Image.Width, WI.Image.Height);
+          end;
+      end;
+      if DirtyCount > 0 then
+        RenderFormDirty(WI.Image, WI.Canvas, WI.LCLForm,
+          Copy(DirtyRects, 0, DirtyCount))
+      else
         RenderForm(WI.Image, WI.Canvas, WI.LCLForm);
     end;
   end;
   if not Any then Exit;
   FNeedRepaint := False;
   DRComposeAndPresent;
+  DRMSuppressFullUntil := GetTickCount64 + CURSOR_PRIORITY_MS;
   { A palette/style switch needs one more composition pass: the pass above ran
     while the control images still held the previous colours, so the screen
     kept the old faces for every injected control. LCL rebuilds those images
@@ -2672,7 +2921,7 @@ begin
     DRM.Free;
     DRM := nil;
     raise Exception.Create(
-      'drmkms: no connected DRM/KMS connector with a usable mode. ' +
+      'drmkms: no usable DRM/KMS connector and /dev/fb0 could not be used. ' +
       'Run as root (or with video group access) on a VT.');
   end;
 
@@ -2687,6 +2936,17 @@ begin
   ScreenImage := TLazIntfImage.Create(ScreenBitmapRawImage, True);
   ScreenDC := TLazCanvas.Create(ScreenImage);
   ScreenFormat := clfBGRA32;
+
+  { Clean copy of the composed frame without the cursor, for the
+    cursor-only fast path. }
+  FCleanRawImage.Description.Init_BPP32_A8R8G8B8_BIO_TTB(
+    ScreenBitmapWidth, ScreenBitmapHeight);
+  FCleanRawImage.CreateData(True);
+  FCleanScreen := TLazIntfImage.Create(FCleanRawImage, True);
+  FCleanScreenValid := False;
+  FCursorOnlyRepaint := False;
+  FDrawnCursorX := -1;
+  FDrawnCursorY := -1;
 
   DRMInputInitialise(DRM.Width, DRM.Height);
   { DRMInputInitialise centres the pointer in DRMPointerX/Y; mirror it
@@ -2705,6 +2965,7 @@ begin
   DRMInputFinalise;
   if Assigned(ScreenDC) then FreeAndNil(ScreenDC);
   if Assigned(ScreenImage) then FreeAndNil(ScreenImage);
+  if Assigned(FCleanScreen) then FreeAndNil(FCleanScreen);
   if Assigned(FTimerList) then
   begin
     for I := 0 to FTimerList.Count - 1 do

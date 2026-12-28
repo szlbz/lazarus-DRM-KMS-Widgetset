@@ -1240,26 +1240,14 @@ var
   lDiagInk: LongInt;
   {$ENDIF}
 
-  { Longest prefix of S whose width stays within AMaxWidth. Advancing glyph by
-    glyph (instead of shrinking from the end) keeps this linear in the number
-    of characters, which matters for the long lines a memo can hand us. }
+  { Longest prefix of S whose width stays within AMaxWidth. The glyph cache
+    in customdrawnwinapi_drmkms.inc does the walk with cached advances; the
+    old per-character CDWLTextWidth(UTF8Copy(...)) allocated one string per
+    glyph and measured through FreeType's kerning tables for every caption
+    of every timer tick once the text overflowed its label. }
   function ClipToWidth(const S: string; AMaxWidth: Single): string;
-  var
-    lIdx, lLen: Integer;
-    lW: Single;
   begin
-    Result := '';
-    if (S = '') or (AMaxWidth <= 0) then Exit;
-    lLen := UTF8Length(S);
-    lW := 0;
-    lIdx := 1;
-    while lIdx <= lLen do
-    begin
-      lW := lW + CDWLTextWidth(ftFont, UTF8Copy(S, lIdx, 1));
-      if lW > AMaxWidth then Break;
-      Inc(lIdx);
-    end;
-    Result := UTF8Copy(S, 1, lIdx - 1);
+    Result := CDWLClipToWidth(ftFont, S, AMaxWidth);
   end;
 
 begin
@@ -1301,24 +1289,18 @@ begin
   // Preparations finished, draw it using LazFreeType
 
   FTDrawer := TIntfFreeTypeDrawer.Create(lDestIntfImage);
-  { Do not reuse lDestCanvas.ExtraFontData here. That TFreeTypeFont instance
-    is shared by every control on the form and its SizeInPoints changes as
-    controls with different fonts paint. EasyLazFreeType keys its glyph cache
-    by glyph index only, so a glyph rasterized at another size gets reused and
-    stretched, which shows up as a filled counter inside W or a solid block
-    where the descender of y should be. Build a private face per draw. }
-  ftFont := TFreeTypeFont.Create;
-  ftFont.Name := BackendGetFontPath(lLogFont, '');
-  { Same unified policy as CreateFont: grayscale AA, no hinting. }
-  ftFont.Hinted := false;
-  ftFont.ClearType := false;
-  ftFont.Quality := grqHighQuality;
-  FreeFTFont := True;
+  { Reuse a cached TFreeTypeFont keyed by (face path, point size) instead of
+    loading and parsing the TTF file on every TextOut. EasyLazFreeType's glyph
+    cache is keyed by glyph index only, so one face must never be shared
+    across different point sizes; CDWLFtFontFor keeps them separate. }
+  FillChar(lLogFont, SizeOf(lLogFont), 0);
+  strcopy(lLogFont.lfFaceName, 'default');
+  ftFont := CDWLFtFontFor(BackendGetFontPath(lLogFont, ''), lFontSize);
+  FreeFTFont := False;
   try
     {$ifdef CD_DRMKMS}
     lPointSize := lFontSize;
     {$endif}
-    ftFont.SizeInPoints:= lFontSize;
     //lFontSize:= MulDiv(lFontSize,72,ftFont.DPI); // convert points to pixels
     { LCL's TextOut hands us the top of the text cell; the FreeType drawer
       wants a baseline. Walk down by the face's own ascent -- a fixed
@@ -1377,12 +1359,12 @@ begin
     end
     else
     {$endif}
-      FTDrawer.DrawText(Str, ftFont, RealX, RealY, lDestCanvas.Font.FPColor, 255);
+      CDWLDrawTextCached(FTDrawer, Str, ftFont, RealX, RealY,
+        lDestCanvas.Font.FPColor);
   finally
     if FreeFTFont then ftFont.Free;
     FTDrawer.Free;
   end;
-
   {$ifdef VerboseCDText}
     DebugLn(':<[WinAPI ExtTextOut]');
   {$endif}
