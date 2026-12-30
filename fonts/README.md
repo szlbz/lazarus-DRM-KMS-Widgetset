@@ -1,4 +1,4 @@
-当执行时出现以下信息时，需要将“DroidSansFallbackFull.ttf”拷贝到/usr/share/fonts目录后就可以。
+当执行出现以下信息时，需要将“DroidSansFallbackFull.ttf”拷贝到/usr/share/fonts目录后就可以。
 
 xxx: create form
 
