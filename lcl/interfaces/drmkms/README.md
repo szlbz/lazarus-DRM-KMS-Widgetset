@@ -80,7 +80,9 @@ sudo ./drmkms_gui_demo-x86_64-linux
 sudo systemctl start gdm3       # 结束后恢复桌面
 ```
 
-权限要求：`/dev/dri/cardN` 可读写（root 或 video 组），`/dev/input/event*` 可读（root 或 input 组）。程序会获取 DRM master 并设置 connector 首选模式；退出时 DROP_MASTER。
+权限要求：`/dev/dri/cardN` 可读写（root 或 video 组），或回退通道下 `/dev/fb0` 可读写（root 或 video 组）；`/dev/input/event*` 可读（root 或 input 组）。程序会获取 DRM master 并设置 connector 首选模式；退出时 DROP_MASTER。
+
+输出通道：优先 DRI/KMS（打开 `/dev/dri/card0..15`）；没有可用 KMS 设备时自动回退 `/dev/fb0`（要求 32bpp、RGB 各 8 位），启动日志会打印 `DRM: using /dev/fb0 (fbdev 800x480 bpp=32 rgb=16/8/0)`。fbdev 通道下不要与 Xorg（fbturbo）/桌面会话共用 fb0，否则鼠标移动会闪回桌面画面——请停显示管理器后在控制台 VT 独占运行。详细机制与性能优化见 [`docs/06-fbdev渲染通道与性能优化.md`](docs/06-fbdev渲染通道与性能优化.md)。
 
 呈现方式：直接写入 SETCRTC 正在扫描的 front framebuffer（单缓冲）。不使用 `ModeValid=0` 的 SETCRTC 翻转——vmwgfx 等驱动会以 EINVAL 拒绝，导致黑屏。
 
@@ -278,6 +280,7 @@ sudo env DRMKMS_INPUT=/dev/input/eventN ./drmkms_gui_demo-aarch64-linux  # 只�
 - 剪贴板仅进程内有效，无系统级选择。
 - 单 CRTC、单输出；显示器热插拔与多屏不支持（输入设备热插拔支持，见上）。
 - 单缓冲呈现（直接写 front buffer），无 page flip、无 vsync 等待，可能有撕裂。
+- fbdev 回退通道仅支持 32bpp、RGB 各 8 位（16/24bpp 的 fb 无法使用）；`KD_GRAPHICS` 需要 `/dev/tty0` 权限，普通用户降级时内核控制台内容可能出现在 fb0 上。
 - 无窗口管理器语义（最小化进任务栏、Alt-Tab）；多窗体以帧缓冲内的 Z 序叠放。
 - 托盘图标为空实现。
 

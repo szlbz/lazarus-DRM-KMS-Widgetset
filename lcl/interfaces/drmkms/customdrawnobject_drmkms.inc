@@ -7,17 +7,98 @@
 var
   DRMSuppressFullUntil: QWord = 0;
 
+{ Active clip rectangle for the clipped region compose.  Only set while
+  DRComposeRectsClipped redraws window chrome; the raw drawing helpers and
+  the text path honour it, everything else is unclipped. }
+var
+  DRClipOn: Boolean = False;
+  DRClipL, DRClipT, DRClipR, DRClipB: LongInt;
+
+procedure DRClipSet(L, T, R, B: LongInt);
+begin
+  DRClipOn := True;
+  DRClipL := L;
+  DRClipT := T;
+  DRClipR := R;
+  DRClipB := B;
+end;
+
+procedure DRClipReset;
+begin
+  DRClipOn := False;
+end;
+
 const
   { A full RenderForm + screen compose costs ~120 ms on slow ARM CPUs.
     Hold off repeat full passes briefly so pointer motion always uses the
     sub-millisecond cursor path; PendingDraw stays queued for the next pass. }
   CURSOR_PRIORITY_MS = 200;
 
+{ Optional profiling (set DRMKMS_PROF=1): accumulates microseconds spent in
+  each stage of input, rendering and composition and prints a summary every
+  two seconds to stderr.  Off by default; the check is a branch. }
+var
+  DRProfInited: Boolean = False;
+  DRProfEnabled: Boolean = False;
+  DRProfLast: QWord = 0;
+  DRProfInUs, DRProfFullUs, DRProfDirtyUs, DRProfComposeUs,
+  DRProfSnapUs, DRProfPresentUs, DRProfCursorUs, DRProfPartUs,
+  DRProfRegUs: QWord;
+  DRProfFullN, DRProfDirtyN, DRProfComposeN, DRProfCursorN,
+  DRProfPartN, DRProfRegN: Integer;
+
+function DRProfOn: Boolean;
+begin
+  if not DRProfInited then
+  begin
+    DRProfEnabled := GetEnvironmentVariable('DRMKMS_PROF') <> '';
+    DRProfInited := True;
+  end;
+  Result := DRProfEnabled;
+end;
+
+function DRNowUs: QWord;
+var
+  TV: TTimeVal;
+begin
+  fpgettimeofday(@TV, nil);
+  Result := QWord(TV.tv_sec) * QWord(1000000) + QWord(TV.tv_usec);
+end;
+
+procedure DRProfFlush;
+var
+  Now: QWord;
+begin
+  if not DRProfEnabled then Exit;
+  Now := DRNowUs;
+  if DRProfLast = 0 then
+  begin
+    DRProfLast := Now;
+    Exit;
+  end;
+  if Now - DRProfLast < QWord(2000000) then Exit;
+  WriteLn(StdErr, 'DRPROF ', (Now - DRProfLast) div 1000, 'ms: in=',
+    DRProfInUs div 1000, ' comp=', DRProfComposeN,
+    ' full=', DRProfFullN, '/', DRProfFullUs div 1000,
+    ' dirty=', DRProfDirtyN, '/', DRProfDirtyUs div 1000,
+    ' cmp=', DRProfComposeUs div 1000, ' snap=', DRProfSnapUs div 1000,
+    ' pres=', DRProfPresentUs div 1000,
+    ' cur=', DRProfCursorN, '/', DRProfCursorUs div 1000,
+    ' part=', DRProfPartN, '/', DRProfPartUs div 1000,
+    ' reg=', DRProfRegN, '/', DRProfRegUs div 1000);
+  DRProfLast := Now;
+  DRProfInUs := 0; DRProfFullUs := 0; DRProfDirtyUs := 0;
+  DRProfComposeUs := 0; DRProfSnapUs := 0; DRProfPresentUs := 0;
+  DRProfCursorUs := 0; DRProfPartUs := 0; DRProfRegUs := 0;
+  DRProfFullN := 0; DRProfDirtyN := 0; DRProfComposeN := 0;
+  DRProfCursorN := 0; DRProfPartN := 0; DRProfRegN := 0;
+end;
+
 { ------------------------------------------------------------------
   Keyboard translation.  evdev codes are the same ones Wayland ships
   in wl_keyboard.key, so the table is intentionally shared with that
   backend; it covers the common US-QWERTY layout. }
-function DREvdevToVK(Code: LongWord): Word;
+function DREvdevToVK(Code: LongWord; NumLocked: Boolean): Word;
 begin
   case Code of
     1: Result := VK_ESCAPE;
@@ -70,6 +151,22 @@ begin
     111: Result := VK_DELETE;
     125: Result := VK_LWIN;
     126: Result := VK_RWIN;
+    { Numeric keypad: evdev 71..83, 96 (KP_Enter), 98 (KP_Equal). }
+    71:  if NumLocked then Result := VK_NUMPAD7 else Result := VK_HOME;
+    72:  if NumLocked then Result := VK_NUMPAD8 else Result := VK_UP;
+    73:  if NumLocked then Result := VK_NUMPAD9 else Result := VK_PRIOR;
+    74:  Result := VK_SUBTRACT;
+    75:  if NumLocked then Result := VK_NUMPAD4 else Result := VK_LEFT;
+    76:  if NumLocked then Result := VK_NUMPAD5 else Result := VK_CLEAR;
+    77:  if NumLocked then Result := VK_NUMPAD6 else Result := VK_RIGHT;
+    78:  Result := VK_ADD;
+    79:  if NumLocked then Result := VK_NUMPAD1 else Result := VK_END;
+    80:  if NumLocked then Result := VK_NUMPAD2 else Result := VK_DOWN;
+    81:  if NumLocked then Result := VK_NUMPAD3 else Result := VK_NEXT;
+    82:  if NumLocked then Result := VK_NUMPAD0 else Result := VK_INSERT;
+    83:  if NumLocked then Result := VK_DECIMAL  else Result := VK_DELETE;
+    96:  Result := VK_RETURN;
+    98:  Result := VK_OEM_PLUS;
   else
     Result := 0;
   end;
@@ -273,7 +370,7 @@ begin
   FWindowList.Delete(I);
   FWindowList.Add(WI);
   FKeyboardFocus := WI;
-  FNeedRepaint := True;
+  DRRequestFullRepaint;
 end;
 
 procedure TCDWidgetSet.DRRestoreFromTaskbar(WI: TDRMWindowInfo);
@@ -292,7 +389,7 @@ begin
     { Hidden at the LCL layer: setting Visible goes through ShowHide, which
       re-syncs WI.Visible and clears the minimised flag. }
     WI.LCLForm.Visible := True;
-  FNeedRepaint := True;
+  DRRequestFullRepaint;
 end;
 
 function TCDWidgetSet.DRPopupsOpen: Boolean;
@@ -353,7 +450,16 @@ begin
       WI.Visible := False;
     FMenuPopupOpenFor := nil;
   end;
+  DRRequestFullRepaint;
+end;
+
+{ Request a repaint that needs the full composer: the caller changed window
+  geometry, chrome, overlays or theme state, so a partial dirty-rect
+  compose would leave the rest of the screen stale. }
+procedure TCDWidgetSet.DRRequestFullRepaint;
+begin
   FNeedRepaint := True;
+  FNeedFullCompose := True;
 end;
 
 { ------------------------------------------------------------------
@@ -370,9 +476,12 @@ var
   Shifted: Boolean;
   NIdx: Integer;
   AllowCursorOnly, SawRel: Boolean;
+  ROld, RNew: TRect;
+  ProfT0: QWord;
 
 begin
   if (DRMInputQueue = nil) or (DRM = nil) then Exit;
+  if DRProfEnabled then ProfT0 := DRNowUs;
   AllowCursorOnly := True;
   SawRel := False;
   while DRMInputQueue.Get(E) do
@@ -413,7 +522,7 @@ begin
             FSoftPanelY := FPointerY - FSoftDragOffsetY;
             FSoftPanelMoved := True;
             DRUpdateSoftKeyboardGeometry;
-            FNeedRepaint := True;
+            DRRequestFullRepaint;
             Continue;
           end;
           if FSoftTogglePressed and (not FSoftToggleDragActive) then
@@ -427,13 +536,16 @@ begin
             FSoftToggleY := FPointerY - FSoftToggleDragOffsetY;
             FSoftToggleMoved := True;
             DRUpdateSoftKeyboardGeometry;
-            FNeedRepaint := True;
+            DRRequestFullRepaint;
             Continue;
           end;
           Hit := DRWindowAt(FPointerX, FPointerY);
           FPointerFocus := Hit;
           { The software cursor is part of the framebuffer, so every
-            pointer movement must trigger a repaint even inside one window. }
+            pointer movement must trigger a repaint even inside one window.
+            Plain FNeedRepaint on purpose: pointer motion stays on the
+            cursor fast path / partial compose instead of forcing a full
+            frame. }
           FNeedRepaint := True;
           if (FDragWI <> nil) and (FDragMode = 1) then
           begin
@@ -441,10 +553,17 @@ begin
               owner leaves it floating over whatever the window reveals,
               so close it, like a native menu does. }
             if DRPopupsOpen then DRClosePopups;
+            ROld := Rect(FDragWI.Left, FDragWI.Top - FDragWI.DecorHeight,
+              FDragWI.Left + FDragWI.LCLForm.Width,
+              FDragWI.Top + FDragWI.MenuHeight + FDragWI.LCLForm.Height);
             FDragWI.Left := FPointerX - FDragOffsetX;
             FDragWI.Top := FPointerY - FDragOffsetY + FDragWI.DecorHeight;
             DRClampWindowToScreen(FDragWI);
-            FNeedRepaint := True;
+            RNew := Rect(FDragWI.Left, FDragWI.Top - FDragWI.DecorHeight,
+              FDragWI.Left + FDragWI.LCLForm.Width,
+              FDragWI.Top + FDragWI.MenuHeight + FDragWI.LCLForm.Height);
+            DRAddRegionRect(ROld);
+            DRAddRegionRect(RNew);
             AllowCursorOnly := False;
             FCursorOnlyRepaint := False;
             Exit;
@@ -458,7 +577,13 @@ begin
             if NIdx <> Hit.HoverMenuIndex then
             begin
               Hit.HoverMenuIndex := NIdx;
-              FNeedRepaint := True;
+              { Only the menu strip's highlight changed: recompose that
+                strip instead of the whole frame. }
+              if (Hit.LCLForm <> nil) and (Hit.MenuHeight > 0) then
+                DRAddRegionRect(Rect(Hit.Left, Hit.Top,
+                  Hit.Left + Hit.LCLForm.Width, Hit.Top + Hit.MenuHeight))
+              else
+                DRRequestFullRepaint;
               AllowCursorOnly := False;
             end;
             CallbackMouseMove(Hit, FPointerX - Hit.Left,
@@ -485,7 +610,7 @@ begin
             FSoftPanelY := FPointerY - FSoftDragOffsetY;
             FSoftPanelMoved := True;
             DRUpdateSoftKeyboardGeometry;
-            FNeedRepaint := True;
+            DRRequestFullRepaint;
             Continue;
           end;
           if FSoftTogglePressed and (not FSoftToggleDragActive) then
@@ -499,7 +624,7 @@ begin
             FSoftToggleY := FPointerY - FSoftToggleDragOffsetY;
             FSoftToggleMoved := True;
             DRUpdateSoftKeyboardGeometry;
-            FNeedRepaint := True;
+            DRRequestFullRepaint;
             Continue;
           end;
           { VMware's VMMouse delivers absolute events.  Without this branch
@@ -508,10 +633,19 @@ begin
           if (FDragWI <> nil) and (FDragMode = 1) then
           begin
             if DRPopupsOpen then DRClosePopups;
+            ROld := Rect(FDragWI.Left, FDragWI.Top - FDragWI.DecorHeight,
+              FDragWI.Left + FDragWI.LCLForm.Width,
+              FDragWI.Top + FDragWI.MenuHeight + FDragWI.LCLForm.Height);
             FDragWI.Left := FPointerX - FDragOffsetX;
             FDragWI.Top := FPointerY - FDragOffsetY + FDragWI.DecorHeight;
             DRClampWindowToScreen(FDragWI);
-            FNeedRepaint := True;
+            RNew := Rect(FDragWI.Left, FDragWI.Top - FDragWI.DecorHeight,
+              FDragWI.Left + FDragWI.LCLForm.Width,
+              FDragWI.Top + FDragWI.MenuHeight + FDragWI.LCLForm.Height);
+            DRAddRegionRect(ROld);
+            DRAddRegionRect(RNew);
+            AllowCursorOnly := False;
+            FCursorOnlyRepaint := False;
             Continue;
           end;
           Hit := DRWindowAt(FPointerX, FPointerY);
@@ -523,7 +657,13 @@ begin
             if NIdx <> Hit.HoverMenuIndex then
             begin
               Hit.HoverMenuIndex := NIdx;
-              FNeedRepaint := True;
+              { Only the menu strip's highlight changed: recompose that
+                strip instead of the whole frame. }
+              if (Hit.LCLForm <> nil) and (Hit.MenuHeight > 0) then
+                DRAddRegionRect(Rect(Hit.Left, Hit.Top,
+                  Hit.Left + Hit.LCLForm.Width, Hit.Top + Hit.MenuHeight))
+              else
+                DRRequestFullRepaint;
               AllowCursorOnly := False;
             end;
             CallbackMouseMove(Hit, FPointerX - Hit.Left,
@@ -564,7 +704,7 @@ begin
             cancelled by hitting the matching soft key. }
           if FSoftKeyboardActive and not DRSoftPassthroughKey(E.Code) then
             Continue;
-          VK := DREvdevToVK(E.Code);
+          VK := DREvdevToVK(E.Code, FNumLocked);
           case E.Code of
             42, 54: FShiftHeld := E.Value <> 0;
             29, 97: FCtrlHeld := E.Value <> 0;
@@ -584,7 +724,24 @@ begin
               ((E.Code >= 16) and (E.Code <= 50)));
             Ch := #0;
             if not (FCtrlHeld or FAltHeld) then
-              Ch := DREvdevToChar(E.Code, Shifted);
+            begin
+              { KP_1..KP_Dot produce digits/operators only with NumLock on. }
+              if (E.Code >= 71) and (E.Code <= 83) and (not FNumLocked) then
+                Ch := #0
+              else
+                Ch := DREvdevToChar(E.Code, Shifted);
+              if (E.Code = 98) and (Ch = #0) then Ch := '=';  { KP_Equal }
+            end;
+
+            { Main-menu keyboard access runs before the IME and the focused
+              control so Alt+<letter> opens the menu bar and arrow keys /
+              Esc navigate the drop-down instead of editing the control
+              underneath it. }
+            if DRHandleMenuKey(WI, VK) then
+            begin
+              DRRequestFullRepaint;
+              Continue;
+            end;
 
             { The built-in IME gets first refusal: in Chinese mode the
               letters belong to a pinyin composition, not to the focused
@@ -596,19 +753,19 @@ begin
             case DRIMEKey(VK, Ch, FCtrlHeld, FAltHeld) of
               ikHandled:
                 begin
-                  FNeedRepaint := True;
+                  DRRequestFullRepaint;
                   Continue;
                 end;
               ikCommit:
                 begin
                   DRSendUTF8(WI, DRIMEPendingCommit);
-                  FNeedRepaint := True;
+                  DRRequestFullRepaint;
                   Continue;
                 end;
               ikCommitPass:
                 begin
                   DRSendUTF8(WI, DRIMEPendingCommit);
-                  FNeedRepaint := True;
+                  DRRequestFullRepaint;
                   { keep going: the key itself must also be delivered }
                 end;
             end;
@@ -622,6 +779,11 @@ begin
     end;
   end;
   FCursorOnlyRepaint := AllowCursorOnly and SawRel and FNeedRepaint;
+  if DRProfEnabled then
+  begin
+    Inc(DRProfInUs, DRNowUs - ProfT0);
+    DRProfFlush;
+  end;
 end;
 
 function TCDWidgetSet.DRSendWheelMsg(ATarget: TControl; X, Y, Delta: Integer;
@@ -731,7 +893,7 @@ begin
     Scrolled.HorzScrollBar.Position := Scrolled.HorzScrollBar.Position + Step
   else
     Scrolled.VertScrollBar.Position := Scrolled.VertScrollBar.Position + Step;
-  FNeedRepaint := True;
+  DRRequestFullRepaint;
 end;
 
 { Replaced below by the full mouse-key handler; declared separately so
@@ -764,7 +926,7 @@ begin
         DRSetSoftKeyboard(True);
       FSoftTogglePressed := False;
       FSoftToggleDragActive := False;
-      FNeedRepaint := True;
+      DRRequestFullRepaint;
       Exit;
     end;
   end;
@@ -810,7 +972,7 @@ begin
           if FSoftPressed = I then DRSoftKeyClick(I);
           FSoftPressed := -1;
         end;
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
       end;
       Exit;
     end;
@@ -820,7 +982,7 @@ begin
         pointer has left the panel in the meantime, otherwise the release
         activates whatever control ends up under the pointer. }
       FSoftPressed := -1;
-      FNeedRepaint := True;
+      DRRequestFullRepaint;
       Exit;
     end;
     { Inside the panel the click belongs to the keyboard (key gaps, margins,
@@ -852,7 +1014,7 @@ begin
       begin
         DRRestoreFromTaskbar(TDRMWindowInfo(FTaskWIs[I]));
         DRRaiseWindow(TDRMWindowInfo(FTaskWIs[I]));
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
       end;
       Exit;
     end;
@@ -948,7 +1110,7 @@ begin
           end;
         end;
         WI.HoverMenuIndex := Idx;
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
         if (TopItem <> nil) and TopItem.Enabled then
           { Anchor the drop-down at the entry's own left edge, the way every
             native menu bar does.  The click X was used here before, so the
@@ -991,14 +1153,14 @@ begin
             WI.SavedWidth, WI.SavedHeight);
         end;
         WI.PendingDraw := True;
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
         Exit;
       end;
       if PtInRect(WI.MinBtnRect, Local) then
       begin
         WI.Minimized := True;
         WI.Visible := False;
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
         Exit;
       end;
       FDragWI := WI;
@@ -1027,6 +1189,7 @@ begin
       begin
         FDragWI := nil;
         FDragMode := 0;
+        FNeedRepaint := True;
       end;
       Exit;
     end;
@@ -1035,6 +1198,8 @@ begin
     begin
       FDragWI := nil;
       FDragMode := 0;
+      { Service control repaints deferred while the drag was in progress. }
+      FNeedRepaint := True;
       Exit;
     end;
     CallbackMouseUp(WI, X - WI.Left, Y - WI.Top - WI.MenuHeight,
@@ -1063,6 +1228,13 @@ begin
   if Y1 < 0 then Y1 := 0;
   if X2 > AImg.Width then X2 := AImg.Width;
   if Y2 > AImg.Height then Y2 := AImg.Height;
+  if DRClipOn then
+  begin
+    if X1 < DRClipL then X1 := DRClipL;
+    if Y1 < DRClipT then Y1 := DRClipT;
+    if X2 > DRClipR then X2 := DRClipR;
+    if Y2 > DRClipB then Y2 := DRClipB;
+  end;
   if (X1 >= X2) or (Y1 >= Y2) then Exit;
   V := LongWord(B) or (LongWord(G) shl 8) or (LongWord(R) shl 16) or $FF000000;
   for Y := Y1 to Y2 - 1 do
@@ -1103,7 +1275,7 @@ begin
     FSoftPanelTop := 0;
   end;
   DRUpdateSoftKeyboardGeometry;
-  FNeedRepaint := True;
+  DRRequestFullRepaint;
 end;
 
 procedure TCDWidgetSet.DRUpdateSoftKeyboardGeometry;
@@ -1297,19 +1469,19 @@ begin
   case DRIMEKey(AKey, ACh, False, False) of
     ikHandled:
       begin
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
         Exit;
       end;
     ikCommit:
       begin
         DRSendUTF8(WI, DRIMEPendingCommit);
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
         Exit;
       end;
     ikCommitPass:
       begin
         DRSendUTF8(WI, DRIMEPendingCommit);
-        FNeedRepaint := True;
+        DRRequestFullRepaint;
       end;
   end;
   CallbackKeyDown(WI, AKey);
@@ -1345,7 +1517,7 @@ begin
         DRSoftInjectKey(FSoftKeys[AIndex].VK, Ch);
       end;
   end;
-  FNeedRepaint := True;
+  DRRequestFullRepaint;
 end;
 
 procedure TCDWidgetSet.DRDrawSoftKeyboard;
@@ -1711,6 +1883,7 @@ end;
 procedure TCDWidgetSet.DRMenuForwardClick(Sender: TObject);
 var
   Original: TMenuItem;
+  Owner: TDRMWindowInfo;
 begin
   { The popup entries are copies: they carry the address of the TMenuItem
     they stand for in Tag, and clicking the copy must run the original
@@ -1718,7 +1891,14 @@ begin
   if not (Sender is TMenuItem) then Exit;
   Original := TMenuItem(TMenuItem(Sender).Tag);
   if Original <> nil then
+  begin
+    { Clear the menu-bar highlight of the drop-down's owner now that the
+      pick closed it (mouse and keyboard activation both end here). }
+    Owner := DRMenuOwnerWindow;
+    if Owner <> nil then
+      Owner.HoverMenuIndex := -1;
     Original.Click;
+  end;
 end;
 
 procedure TCDWidgetSet.DRPopupSubMenu(AMenuItem: TMenuItem; X, Y: LongInt);
@@ -1776,6 +1956,186 @@ begin
   end;
   FMenuPopup.PopUp(X, Y);
   FMenuPopupOpenFor := Pointer(AMenuItem);
+end;
+
+function DRMenuKeyIsMnemonic(AKey: Word): Boolean;
+begin
+  Result := ((AKey >= VK_A) and (AKey <= VK_Z)) or
+            ((AKey >= VK_0) and (AKey <= VK_9));
+end;
+
+{ Index among the visible top-level menu entries of the one whose caption
+  accelerator matches AKey, or -1.  Mirrors the layout order used by
+  DRUpdateMenuGeometry/MenuRects. }
+function DRMenuMnemonicIndex(M: TMainMenu; AKey: Word): Integer;
+var
+  I, Vis, Pos: Integer;
+  Cap: string;
+  Want: Char;
+begin
+  Result := -1;
+  if (M = nil) or not DRMenuKeyIsMnemonic(AKey) then Exit;
+  if (AKey >= VK_A) and (AKey <= VK_Z) then
+    Want := Chr(Ord('A') + (AKey - VK_A))
+  else
+    Want := Chr(Ord('0') + (AKey - VK_0));
+  Vis := 0;
+  for I := 0 to M.Items.Count - 1 do
+  begin
+    if not M.Items[I].Visible then Continue;
+    Cap := M.Items[I].Caption;
+    Pos := DeleteAmpersands(Cap);
+    if (Pos > 0) and (Pos <= Length(Cap)) and
+       (UpCase(Cap[Pos]) = Want) and M.Items[I].Enabled then
+      Exit(Vis);
+    Inc(Vis);
+  end;
+end;
+
+{ Window whose main menu contains the top-level entry whose drop-down is
+  currently open.  While a drop-down is up the keyboard focus sits on the
+  popup form, so this recovers the owner window for menu-bar navigation. }
+function TCDWidgetSet.DRMenuOwnerWindow: TDRMWindowInfo;
+var
+  I, J: Integer;
+  W: TDRMWindowInfo;
+  M: TMainMenu;
+  lTop: TMenuItem;
+begin
+  Result := nil;
+  if (FWindowList = nil) or (FMenuPopupOpenFor = nil) then Exit;
+  lTop := TMenuItem(FMenuPopupOpenFor);
+  for I := FWindowList.Count - 1 downto 0 do
+  begin
+    W := TDRMWindowInfo(FWindowList[I]);
+    if (W = nil) or (not W.Visible) or (W.LCLForm = nil) then Continue;
+    if W.LCLForm.ClassNameIs('TCDPopUpMenuForm') then Continue;
+    M := W.LCLForm.Menu;
+    if M = nil then Continue;
+    for J := 0 to M.Items.Count - 1 do
+      if M.Items[J] = lTop then Exit(W);
+  end;
+end;
+
+function TCDWidgetSet.DRHandleMenuKey(WI: TDRMWindowInfo; AKey: Word): Boolean;
+var
+  Owner: TDRMWindowInfo;
+  PopupsOpen: Boolean;
+  M: TMainMenu;
+  I, J, Vis, CurVis, Count, NextVis, Idx: Integer;
+  TopItem, NextItem, CurItem: TMenuItem;
+
+  function VisibleItemAt(AIndex: Integer): TMenuItem;
+  var
+    K, V: Integer;
+  begin
+    Result := nil;
+    V := 0;
+    for K := 0 to M.Items.Count - 1 do
+    begin
+      if not M.Items[K].Visible then Continue;
+      if V = AIndex then Exit(M.Items[K]);
+      Inc(V);
+    end;
+  end;
+
+begin
+  Result := False;
+  PopupsOpen := DRPopupsOpen;
+  { Alt+<mnemonic> opens the matching top-level menu; while a drop-down is
+    already open it switches to the requested top-level menu instead. }
+  if FAltHeld and (not FCtrlHeld) and DRMenuKeyIsMnemonic(AKey) and
+     ((not PopupsOpen) or (FMenuPopupOpenFor <> nil)) then
+  begin
+    if PopupsOpen then
+      Owner := DRMenuOwnerWindow
+    else
+      Owner := WI;
+    if (Owner <> nil) and (Owner.LCLForm <> nil) then
+    begin
+      M := Owner.LCLForm.Menu;
+      Idx := DRMenuMnemonicIndex(M, AKey);
+      if Idx >= 0 then
+      begin
+        DRUpdateMenuGeometry(Owner);
+        TopItem := VisibleItemAt(Idx);
+        if (TopItem <> nil) and (Idx <= High(Owner.MenuRects)) then
+        begin
+          Owner.HoverMenuIndex := Idx;
+          DRRequestFullRepaint;
+          DRPopupSubMenu(TopItem, Owner.MenuRects[Idx].Left,
+            Owner.Top + Owner.MenuHeight);
+          Exit(True);
+        end;
+      end;
+    end;
+  end;
+  if (not PopupsOpen) or (FMenuPopupOpenFor = nil) then Exit;
+  { Left/Right switch between neighbouring top-level menus.  Up/Down, Enter
+    and item mnemonics are handled by the drop-down form's key handler. }
+  if (AKey = VK_LEFT) or (AKey = VK_RIGHT) then
+  begin
+    Owner := DRMenuOwnerWindow;
+    if (Owner <> nil) and (Owner.LCLForm <> nil) and
+       (Owner.LCLForm.Menu <> nil) then
+    begin
+      M := Owner.LCLForm.Menu;
+      DRUpdateMenuGeometry(Owner);
+      CurItem := TMenuItem(FMenuPopupOpenFor);
+      Count := 0;
+      CurVis := -1;
+      for I := 0 to M.Items.Count - 1 do
+      begin
+        if not M.Items[I].Visible then Continue;
+        if M.Items[I] = CurItem then CurVis := Count;
+        Inc(Count);
+      end;
+      if (CurVis >= 0) and (Count > 1) then
+      begin
+        NextVis := CurVis;
+        NextItem := nil;
+        for J := 1 to Count do
+        begin
+          if AKey = VK_RIGHT then
+          begin
+            Inc(NextVis);
+            if NextVis >= Count then NextVis := 0;
+          end
+          else
+          begin
+            Dec(NextVis);
+            if NextVis < 0 then NextVis := Count - 1;
+          end;
+          TopItem := VisibleItemAt(NextVis);
+          if (TopItem <> nil) and (TopItem <> CurItem) and
+             TopItem.Enabled and (TopItem.Count > 0) then
+          begin
+            NextItem := TopItem;
+            Break;
+          end;
+        end;
+        if NextItem <> nil then
+        begin
+          Owner.HoverMenuIndex := NextVis;
+          DRRequestFullRepaint;
+          if NextVis <= High(Owner.MenuRects) then
+            DRPopupSubMenu(NextItem, Owner.MenuRects[NextVis].Left,
+              Owner.Top + Owner.MenuHeight);
+        end;
+      end;
+    end;
+    Exit(True);
+  end;
+  { Escape closes the drop-down from here as well so it still works while
+    an IME composition or the focused control would consume the key. }
+  if AKey = VK_ESCAPE then
+  begin
+    Owner := DRMenuOwnerWindow;
+    DRClosePopups;
+    if Owner <> nil then
+      Owner.HoverMenuIndex := -1;
+    Exit(True);
+  end;
 end;
 
 const
@@ -1860,17 +2220,46 @@ begin
   end;
 end;
 
+{ One-pixel window border in the caption colour, drawn over the outer edge
+  of the client area.  A full or clipped compose ends with this after the
+  client image; partial dirty repaints must redraw it too, otherwise the
+  blitted client pixels wipe the edge the first time a control repaints
+  (a dialog lost its frame right after appearing and regained it on drag). }
+procedure DRDrawWindowBorder(WI: TDRMWindowInfo; AImg: TLazIntfImage;
+  AActive: Boolean);
+var
+  CapL, CapT, CapR, WinBottom, R, G, B: LongInt;
+begin
+  if (WI = nil) or (WI.LCLForm = nil) or (AImg = nil) then Exit;
+  CapL := WI.Left;
+  CapT := WI.Top - WI.DecorHeight;
+  CapR := WI.Left + WI.LCLForm.Width;
+  WinBottom := WI.Top + WI.MenuHeight + WI.LCLForm.Height - 1;
+  if AActive then
+  begin
+    R := 58; G := 92; B := 140;
+  end
+  else
+  begin
+    R := 196; G := 199; B := 204;
+  end;
+  DRImageFillRect(AImg, CapL, CapT, CapR, CapT + 1, R, G, B);
+  DRImageFillRect(AImg, CapL, WinBottom - 1, CapR, WinBottom, R, G, B);
+  DRImageFillRect(AImg, CapL, CapT, CapL + 1, WinBottom, R, G, B);
+  DRImageFillRect(AImg, CapR - 1, CapT, CapR, WinBottom, R, G, B);
+end;
+
 procedure TCDWidgetSet.DRDrawWindow(WI: TDRMWindowInfo);
 var
   LF: TLogFont;
   FontPath: string;
-  W, H, Y, SrcX, DstX: LongInt;
+  W, H, Y, SrcX, DstX, SrcY, DstY: LongInt;
   BtnW, BtnH, BtnY, DecorTop, Asc, TxtY, BtnRight: LongInt;
   ShowMin, ShowMax, ShowClose: Boolean;
   TitleR, TitleG, TitleB: Byte;
   TitleColor: TFPColor;
   CapL, CapT, CapR, CapB: LongInt;
-  WinBottom, ClientTop: LongInt;
+  ClientTop: LongInt;
   lFocusPos: TPoint;
   lFX, lFY, lFR, lFB: LongInt;
   lActive, lHoverWin: Boolean;
@@ -2014,7 +2403,35 @@ begin
     if W < 0 then W := 0;
     H := WI.Image.Height;
     if ClientTop + H > DRM.Height then H := DRM.Height - ClientTop;
-    if W > 0 then
+    if DRClipOn then
+    begin
+      { Clip columns to the active region. }
+      if DstX < DRClipL then
+      begin
+        Inc(SrcX, DRClipL - DstX);
+        Dec(W, DRClipL - DstX);
+        DstX := DRClipL;
+      end;
+      if DstX + W > DRClipR then W := DRClipR - DstX;
+      { Row range: image row Y maps to screen row ClientTop + Y. }
+      SrcY := 0;
+      DstY := ClientTop;
+      if DstY < DRClipT then
+      begin
+        Inc(SrcY, DRClipT - DstY);
+        Dec(H, DRClipT - DstY);
+        DstY := DRClipT;
+      end;
+      if DstY + H > DRClipB then H := DRClipB - DstY;
+      if (W > 0) and (H > 0) then
+        for Y := 0 to H - 1 do
+          Move(PByte(PtrUInt(WI.Image.GetDataLineStart(SrcY + Y)) +
+            PtrUInt(SrcX) * 4)^,
+            PByte(PtrUInt(ScreenImage.GetDataLineStart(DstY + Y)) +
+              PtrUInt(DstX) * 4)^,
+            W * 4);
+    end
+    else if W > 0 then
       for Y := 0 to H - 1 do
         if ClientTop + Y >= 0 then
           Move(PByte(PtrUInt(WI.Image.GetDataLineStart(Y)) + PtrUInt(SrcX) * 4)^,
@@ -2046,22 +2463,7 @@ begin
     meets the desktop, so a dialog looks like a floating white rectangle
     and the title strip looks pasted on.  Drawn last so the client image
     cannot cover it. }
-  WinBottom := CapB + WI.MenuHeight + WI.LCLForm.Height - 1;
-  if WI = FKeyboardFocus then
-  begin
-    TitleR := 58; TitleG := 92; TitleB := 140;
-  end
-  else
-  begin
-    TitleR := 196; TitleG := 199; TitleB := 204;
-  end;
-  DRImageFillRect(ScreenImage, CapL, CapT, CapR, CapT + 1, TitleR, TitleG, TitleB);
-  DRImageFillRect(ScreenImage, CapL, WinBottom - 1, CapR, WinBottom,
-    TitleR, TitleG, TitleB);
-  DRImageFillRect(ScreenImage, CapL, CapT, CapL + 1, WinBottom,
-    TitleR, TitleG, TitleB);
-  DRImageFillRect(ScreenImage, CapR - 1, CapT, CapR, WinBottom,
-    TitleR, TitleG, TitleB);
+  DRDrawWindowBorder(WI, ScreenImage, WI = FKeyboardFocus);
 end;
 
 { ------------------------------------------------------------------
@@ -2531,8 +2933,10 @@ var
   R: TRect;
   LF: TLOGFONT;
   FontPath: string;
+  ProfT0: QWord;
 begin
   if (DRM = nil) or (ScreenImage = nil) then Exit;
+  if DRProfEnabled then ProfT0 := DRNowUs;
 
   { Any canvas state left behind by a previous form render (window origin,
     clip region) must not leak into the composition: reset it, then paint
@@ -2661,6 +3065,11 @@ begin
   FDrawnCursorX := FPointerX;
   FDrawnCursorY := FPointerY;
   FCursorOnlyRepaint := False;
+  if DRProfEnabled then
+  begin
+    Inc(DRProfComposeUs, DRNowUs - ProfT0);
+    Inc(DRProfComposeN);
+  end;
 end;
 
 { Fast path for pointer movement: restore the old cursor box from the clean
@@ -2672,8 +3081,10 @@ const
 var
   OldX, OldY, NewX, NewY, ULeft, UTop, URight, UBottom,
   EraseL, EraseR, EraseT, EraseB, Row: LongInt;
+  ProfT0: QWord;
 begin
   Result := False;
+  if DRProfEnabled then ProfT0 := DRNowUs;
   if (DRM = nil) or (ScreenImage = nil) or (FCleanScreen = nil) or
      (not FCleanScreenValid) or (not FMousePresent) or DRIMEChinese then
     Exit;
@@ -2720,8 +3131,11 @@ begin
     if URight > DRM.Width then URight := DRM.Width;
     if UBottom > DRM.Height then UBottom := DRM.Height;
     if (ULeft < URight) and (UTop < UBottom) then
+    begin
       DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)),
         DRM.Width * 4, ULeft, UTop, URight - ULeft, UBottom - UTop);
+      DRM.DirtyRect(ULeft, UTop, URight - ULeft, UBottom - UTop);
+    end;
   end
   else
   begin
@@ -2734,8 +3148,11 @@ begin
     if URight > DRM.Width then URight := DRM.Width;
     if UBottom > DRM.Height then UBottom := DRM.Height;
     if (ULeft < URight) and (UTop < UBottom) then
+    begin
       DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)),
         DRM.Width * 4, ULeft, UTop, URight - ULeft, UBottom - UTop);
+      DRM.DirtyRect(ULeft, UTop, URight - ULeft, UBottom - UTop);
+    end;
     ULeft := NewX;
     UTop := NewY;
     URight := NewX + CURSOR_BOX;
@@ -2745,11 +3162,19 @@ begin
     if URight > DRM.Width then URight := DRM.Width;
     if UBottom > DRM.Height then UBottom := DRM.Height;
     if (ULeft < URight) and (UTop < UBottom) then
+    begin
       DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)),
         DRM.Width * 4, ULeft, UTop, URight - ULeft, UBottom - UTop);
+      DRM.DirtyRect(ULeft, UTop, URight - ULeft, UBottom - UTop);
+    end;
   end;
   FDrawnCursorX := NewX;
   FDrawnCursorY := NewY;
+  if DRProfEnabled then
+  begin
+    Inc(DRProfCursorUs, DRNowUs - ProfT0);
+    Inc(DRProfCursorN);
+  end;
   Result := True;
 end;
 
@@ -2792,14 +3217,381 @@ begin
     end;
 end;
 
+function TCDWidgetSet.DRComposeDirty(const ARects: array of TRect;
+  ACount: Integer): Boolean;
+const
+  CURSOR_BOX = 20;
+var
+  I, J, Row, ClientTop, ImgW, ImgH, X, Y, W, H: LongInt;
+  WI, O, TopMost: TDRMWindowInfo;
+  Owners: array of TDRMWindowInfo;
+  Clipped: array of TRect;
+  R, WR, Tmp, CR: TRect;
+  Src, Dst, Clean: PByte;
+  OldX, OldY, EL, ET, ER, EB: LongInt;
+  ProfT0: QWord;
+begin
+  Result := False;
+  if DRProfEnabled then ProfT0 := DRNowUs;
+  if (DRM = nil) or (ScreenImage = nil) or (FCleanScreen = nil) or
+     (not FCleanScreenValid) or (not FMousePresent) or DRIMEChinese then
+    Exit;
+  if FSoftKeyboardActive or (Length(FTaskRects) > 0) then Exit;
+  if FDragWI <> nil then Exit;
+  SetLength(Owners, ACount);
+  SetLength(Clipped, ACount);
+  TopMost := DRTopMostWindow;
+  { Validate: clip every rect to the screen and to the client image of the
+    topmost visible window covering it, and keep it clear of the
+    soft-keyboard toggle. }
+  for I := 0 to ACount - 1 do
+  begin
+    R := ARects[I];
+    Owners[I] := nil;
+    Clipped[I] := Rect(0, 0, 0, 0);
+    if IsRectEmpty(R) then Continue;
+    if not IntersectRect(R, R, Rect(0, 0, DRM.Width, DRM.Height)) then
+      Continue;
+    if (FSoftToggleRect.Right > FSoftToggleRect.Left) and
+       IntersectRect(Tmp, FSoftToggleRect, R) then Exit;
+    O := nil;
+    for J := 0 to FWindowList.Count - 1 do
+    begin
+      WI := TDRMWindowInfo(FWindowList[J]);
+      if (WI = nil) or (not WI.Visible) or (WI = TopMost) or
+         (WI.LCLForm = nil) then Continue;
+      WR := Rect(WI.Left, WI.Top - WI.DecorHeight,
+        WI.Left + WI.LCLForm.Width, WI.Top + WI.MenuHeight + WI.LCLForm.Height);
+      if IntersectRect(Tmp, WR, R) then O := WI;
+    end;
+    if (TopMost <> nil) and TopMost.Visible and (TopMost.LCLForm <> nil) then
+    begin
+      WI := TopMost;
+      WR := Rect(WI.Left, WI.Top - WI.DecorHeight,
+        WI.Left + WI.LCLForm.Width, WI.Top + WI.MenuHeight + WI.LCLForm.Height);
+      if IntersectRect(Tmp, WR, R) then O := WI;
+    end;
+    if (O = nil) or (O.Image = nil) then Exit;
+    ClientTop := O.Top + O.MenuHeight;
+    ImgW := O.Image.Width;
+    ImgH := O.Image.Height;
+    CR := Rect(O.Left, ClientTop, O.Left + ImgW, ClientTop + ImgH);
+    if not IntersectRect(R, R, CR) then Continue;
+    Owners[I] := O;
+    Clipped[I] := R;
+  end;
+
+  { Erase the previously drawn arrow; the clean snapshot holds the
+    background under it. }
+  OldX := FDrawnCursorX;
+  OldY := FDrawnCursorY;
+  if (OldX >= 0) and (OldY >= 0) then
+  begin
+    EL := OldX;
+    ET := OldY;
+    ER := OldX + CURSOR_BOX;
+    EB := OldY + CURSOR_BOX;
+    if EL < 0 then EL := 0;
+    if ET < 0 then ET := 0;
+    if ER > ScreenImage.Width then ER := ScreenImage.Width;
+    if EB > ScreenImage.Height then EB := ScreenImage.Height;
+    if (EL < ER) and (ET < EB) then
+      for Row := ET to EB - 1 do
+        Move(PByte(FCleanScreen.GetDataLineStart(Row) + EL * 4)^,
+          PByte(ScreenImage.GetDataLineStart(Row) + EL * 4)^,
+          PtrUInt(ER - EL) * 4);
+  end;
+
+  { Copy the changed client pixels into the frame and the clean snapshot. }
+  for I := 0 to ACount - 1 do
+  begin
+    O := Owners[I];
+    if O = nil then Continue;
+    R := Clipped[I];
+    ClientTop := O.Top + O.MenuHeight;
+    X := R.Left - O.Left;
+    Y := R.Top - ClientTop;
+    W := R.Right - R.Left;
+    H := R.Bottom - R.Top;
+    for Row := 0 to H - 1 do
+    begin
+      Src := PByte(O.Image.GetDataLineStart(Y + Row)) + PtrUInt(X) * 4;
+      Dst := PByte(ScreenImage.GetDataLineStart(R.Top + Row)) +
+        PtrUInt(R.Left) * 4;
+      Move(Src^, Dst^, PtrUInt(W) * 4);
+      Clean := PByte(FCleanScreen.GetDataLineStart(R.Top + Row)) +
+        PtrUInt(R.Left) * 4;
+      Move(Src^, Clean^, PtrUInt(W) * 4);
+    end;
+  end;
+
+  { Client pixels overwrite the 1px window border drawn over the edge of the
+    client area; repaint it clipped to each dirty rectangle on both the
+    screen frame and the clean snapshot. }
+  for I := 0 to ACount - 1 do
+  begin
+    O := Owners[I];
+    if O = nil then Continue;
+    R := Clipped[I];
+    DRClipSet(R.Left, R.Top, R.Right, R.Bottom);
+    try
+      DRDrawWindowBorder(O, ScreenImage, O = FKeyboardFocus);
+      DRDrawWindowBorder(O, FCleanScreen, O = FKeyboardFocus);
+    finally
+      DRClipReset;
+    end;
+  end;
+
+  if FMousePresent then
+    DRCursorDrawArrow(ScreenImage, FPointerX, FPointerY);
+
+  { Present the dirty rectangles. }
+  for I := 0 to ACount - 1 do
+  begin
+    R := Clipped[I];
+    if IsRectEmpty(R) then Continue;
+    DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)), DRM.Width * 4,
+      R.Left, R.Top, R.Right - R.Left, R.Bottom - R.Top);
+    DRM.DirtyRect(R.Left, R.Top, R.Right - R.Left, R.Bottom - R.Top);
+  end;
+
+  { If the pointer also moved, the old and new cursor boxes changed. }
+  if (OldX <> FPointerX) or (OldY <> FPointerY) then
+  begin
+    EL := OldX;
+    ET := OldY;
+    ER := OldX + CURSOR_BOX;
+    EB := OldY + CURSOR_BOX;
+    if EL < 0 then EL := 0;
+    if ET < 0 then ET := 0;
+    if ER > DRM.Width then ER := DRM.Width;
+    if EB > DRM.Height then EB := DRM.Height;
+    if (OldX >= 0) and (OldY >= 0) and (EL < ER) and (ET < EB) then
+    begin
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)), DRM.Width * 4,
+        EL, ET, ER - EL, EB - ET);
+      DRM.DirtyRect(EL, ET, ER - EL, EB - ET);
+    end;
+    EL := FPointerX;
+    ET := FPointerY;
+    ER := FPointerX + CURSOR_BOX;
+    EB := FPointerY + CURSOR_BOX;
+    if EL < 0 then EL := 0;
+    if ET < 0 then ET := 0;
+    if ER > DRM.Width then ER := DRM.Width;
+    if EB > DRM.Height then EB := DRM.Height;
+    if (EL < ER) and (ET < EB) then
+    begin
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)), DRM.Width * 4,
+        EL, ET, ER - EL, EB - ET);
+      DRM.DirtyRect(EL, ET, ER - EL, EB - ET);
+    end;
+  end;
+
+  FDrawnCursorX := FPointerX;
+  FDrawnCursorY := FPointerY;
+  if DRProfEnabled then
+  begin
+    Inc(DRProfPartUs, DRNowUs - ProfT0);
+    Inc(DRProfPartN);
+  end;
+  Result := True;
+end;
+
+procedure TCDWidgetSet.DRAddRegionRect(const R: TRect);
+var
+  N: Integer;
+  RR: TRect;
+begin
+  if IsRectEmpty(R) then Exit;
+  RR := R;
+  if DRM <> nil then
+    if not IntersectRect(RR, RR, Rect(0, 0, DRM.Width, DRM.Height)) then Exit;
+  N := Length(FRegionRects);
+  SetLength(FRegionRects, N + 1);
+  FRegionRects[N] := RR;
+  FRegionCompose := True;
+  FNeedRepaint := True;
+end;
+
+{ Clipped recompose of the queued screen rectangles: each rectangle is
+  cleared to the desktop colour and every visible window intersecting it is
+  redrawn in composition order with all drawing clipped to the rectangle
+  (see DRClipSet / DRImageFillRect / DRDrawWindow / WLDualTextOut).  Used
+  for window drags and menu-bar hover, where only the window chrome and
+  its client region change.  Returns False when an overlay (soft keyboard,
+  IME strip, taskbar) is present or a rectangle is off-screen, so the
+  caller falls back to a full frame. }
+function TCDWidgetSet.DRComposeRectsClipped: Boolean;
+const
+  CURSOR_BOX = 20;
+var
+  I, J, Row, N: LongInt;
+  WI, TopMost: TDRMWindowInfo;
+  R, WR, Tmp: TRect;
+  OldX, OldY, EL, ET, ER, EB: LongInt;
+  ProfT0: QWord;
+begin
+  Result := False;
+  if DRProfEnabled then ProfT0 := DRNowUs;
+  if (DRM = nil) or (ScreenImage = nil) or (FCleanScreen = nil) or
+     (not FCleanScreenValid) or (not FMousePresent) then Exit;
+  if FSoftKeyboardActive or DRIMEChinese or (Length(FTaskRects) > 0) then Exit;
+  N := Length(FRegionRects);
+  if N = 0 then Exit;
+  for I := 0 to N - 1 do
+  begin
+    R := FRegionRects[I];
+    if IsRectEmpty(R) then Continue;
+    if (R.Left < 0) or (R.Top < 0) or (R.Right > DRM.Width) or
+       (R.Bottom > DRM.Height) then Exit;
+    if (FSoftToggleRect.Right > FSoftToggleRect.Left) and
+       IntersectRect(Tmp, FSoftToggleRect, R) then Exit;
+  end;
+  { Coalesce overlapping rectangles into their bounding box, so a dragged
+    window is not redrawn twice over its old/new overlap. }
+  if N > 1 then
+    for I := 0 to N - 2 do
+      if not IsRectEmpty(FRegionRects[I]) then
+        for J := I + 1 to N - 1 do
+          if (not IsRectEmpty(FRegionRects[J])) and
+             IntersectRect(Tmp, FRegionRects[I], FRegionRects[J]) then
+          begin
+            R := FRegionRects[I];
+            if FRegionRects[J].Left < R.Left then R.Left := FRegionRects[J].Left;
+            if FRegionRects[J].Top < R.Top then R.Top := FRegionRects[J].Top;
+            if FRegionRects[J].Right > R.Right then R.Right := FRegionRects[J].Right;
+            if FRegionRects[J].Bottom > R.Bottom then R.Bottom := FRegionRects[J].Bottom;
+            FRegionRects[I] := R;
+            FRegionRects[J] := Rect(0, 0, 0, 0);
+          end;
+
+  { Erase the previously drawn arrow; the clean snapshot holds the
+    background under it. }
+  OldX := FDrawnCursorX;
+  OldY := FDrawnCursorY;
+  if (OldX >= 0) and (OldY >= 0) then
+  begin
+    EL := OldX;
+    ET := OldY;
+    ER := OldX + CURSOR_BOX;
+    EB := OldY + CURSOR_BOX;
+    if EL < 0 then EL := 0;
+    if ET < 0 then ET := 0;
+    if ER > ScreenImage.Width then ER := ScreenImage.Width;
+    if EB > ScreenImage.Height then EB := ScreenImage.Height;
+    if (EL < ER) and (ET < EB) then
+      for Row := ET to EB - 1 do
+        Move(PByte(FCleanScreen.GetDataLineStart(Row) + EL * 4)^,
+          PByte(ScreenImage.GetDataLineStart(Row) + EL * 4)^,
+          PtrUInt(ER - EL) * 4);
+  end;
+
+  TopMost := DRTopMostWindow;
+  for I := 0 to N - 1 do
+  begin
+    R := FRegionRects[I];
+    if IsRectEmpty(R) then Continue;
+    DRClipSet(R.Left, R.Top, R.Right, R.Bottom);
+    try
+      DRImageFillRect(ScreenImage, R.Left, R.Top, R.Right, R.Bottom,
+        96, 112, 128);
+      if FWindowList <> nil then
+      begin
+        for J := 0 to FWindowList.Count - 1 do
+        begin
+          WI := TDRMWindowInfo(FWindowList[J]);
+          if (WI = nil) or (not WI.Visible) or (WI = TopMost) or
+             (WI.LCLForm = nil) then Continue;
+          WR := Rect(WI.Left, WI.Top - WI.DecorHeight,
+            WI.Left + WI.LCLForm.Width,
+            WI.Top + WI.MenuHeight + WI.LCLForm.Height);
+          if IntersectRect(Tmp, WR, R) then DRDrawWindow(WI);
+        end;
+        if (TopMost <> nil) and TopMost.Visible and
+           (TopMost.LCLForm <> nil) then
+        begin
+          WI := TopMost;
+          WR := Rect(WI.Left, WI.Top - WI.DecorHeight,
+            WI.Left + WI.LCLForm.Width,
+            WI.Top + WI.MenuHeight + WI.LCLForm.Height);
+          if IntersectRect(Tmp, WR, R) then DRDrawWindow(WI);
+        end;
+      end;
+    finally
+      DRClipReset;
+    end;
+    { Keep the clean snapshot in sync with the freshly composed region. }
+    for Row := R.Top to R.Bottom - 1 do
+      Move(PByte(ScreenImage.GetDataLineStart(Row) + R.Left * 4)^,
+        PByte(FCleanScreen.GetDataLineStart(Row) + R.Left * 4)^,
+        PtrUInt(R.Right - R.Left) * 4);
+  end;
+
+  if FMousePresent then
+    DRCursorDrawArrow(ScreenImage, FPointerX, FPointerY);
+
+  for I := 0 to N - 1 do
+  begin
+    R := FRegionRects[I];
+    if IsRectEmpty(R) then Continue;
+    DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)), DRM.Width * 4,
+      R.Left, R.Top, R.Right - R.Left, R.Bottom - R.Top);
+    DRM.DirtyRect(R.Left, R.Top, R.Right - R.Left, R.Bottom - R.Top);
+  end;
+
+  if (OldX <> FPointerX) or (OldY <> FPointerY) then
+  begin
+    EL := OldX;
+    ET := OldY;
+    ER := OldX + CURSOR_BOX;
+    EB := OldY + CURSOR_BOX;
+    if EL < 0 then EL := 0;
+    if ET < 0 then ET := 0;
+    if ER > DRM.Width then ER := DRM.Width;
+    if EB > DRM.Height then EB := DRM.Height;
+    if (OldX >= 0) and (OldY >= 0) and (EL < ER) and (ET < EB) then
+    begin
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)), DRM.Width * 4,
+        EL, ET, ER - EL, EB - ET);
+      DRM.DirtyRect(EL, ET, ER - EL, EB - ET);
+    end;
+    EL := FPointerX;
+    ET := FPointerY;
+    ER := FPointerX + CURSOR_BOX;
+    EB := FPointerY + CURSOR_BOX;
+    if EL < 0 then EL := 0;
+    if ET < 0 then ET := 0;
+    if ER > DRM.Width then ER := DRM.Width;
+    if EB > DRM.Height then EB := DRM.Height;
+    if (EL < ER) and (ET < EB) then
+    begin
+      DRM.PresentRect(PByte(ScreenImage.GetDataLineStart(0)), DRM.Width * 4,
+        EL, ET, ER - EL, EB - ET);
+      DRM.DirtyRect(EL, ET, ER - EL, EB - ET);
+    end;
+  end;
+
+  FDrawnCursorX := FPointerX;
+  FDrawnCursorY := FPointerY;
+  if DRProfEnabled then
+  begin
+    Inc(DRProfRegUs, DRNowUs - ProfT0);
+    Inc(DRProfRegN);
+  end;
+  Result := True;
+end;
+
 procedure TCDWidgetSet.DRPaintAllPending;
 var
-  I, J, DirtyCount: Integer;
+  I, J, DirtyCount, OldW, OldH, SDCount, ClientTop: Integer;
   WI: TDRMWindowInfo;
-  Any, CanFast: Boolean;
+  Any, CanFast, PartialOK: Boolean;
   List: TFPList;
   CD: TCDWinControl;
-  DirtyRects: TDRDirtyRectArray;
+  DirtyRects, SDirty: TDRDirtyRectArray;
+  R: TRect;
+  ProfT0: QWord;
 begin
   if (DRM = nil) or (FWindowList = nil) then Exit;
   { Cursor-priority window after a full pass: defer queued control repaints
@@ -2838,27 +3630,81 @@ begin
       Exit;
     end;
   end;
+  if FRegionCompose then
+  begin
+    CanFast := True;
+    for I := 0 to FWindowList.Count - 1 do
+    begin
+      WI := TDRMWindowInfo(FWindowList[I]);
+      if (WI <> nil) and WI.PendingDraw then
+      begin
+        { While a window is being dragged (caret ticks of a focused edit,
+          hover invalidations) keep the cheap clipped chrome recompose and
+          leave PendingDraw set for the pass after the drag ends; falling
+          back to a full-frame compose here causes a hitch every 500 ms. }
+        if FDragWI = nil then
+        begin
+          CanFast := False;
+          Break;
+        end;
+      end;
+    end;
+    if CanFast and (not FNeedFullCompose) and (DRExtraComposePasses = 0) and
+       (not CDForceDrawAllControlBackgrounds) and DRComposeRectsClipped then
+    begin
+      FRegionCompose := False;
+      SetLength(FRegionRects, 0);
+      FNeedRepaint := False;
+      FCursorOnlyRepaint := False;
+      Exit;
+    end;
+    { The clipped path could not be used: do a full frame instead. }
+    FRegionCompose := False;
+    SetLength(FRegionRects, 0);
+    FNeedFullCompose := True;
+    FNeedRepaint := True;
+  end;
   FCursorOnlyRepaint := False;
   Any := FNeedRepaint;
+  PartialOK := (not FNeedFullCompose) and (DRExtraComposePasses = 0) and
+               (not CDForceDrawAllControlBackgrounds) and
+               (FDragWI = nil);
+  SDCount := 0;
+  SetLength(SDirty, 0);
   for I := 0 to FWindowList.Count - 1 do
   begin
     WI := TDRMWindowInfo(FWindowList[I]);
-    if (WI <> nil) and WI.PendingDraw then
+    if WI = nil then Continue;
+    if WI.Minimized and (not WI.Visible) then PartialOK := False;
+    if not WI.PendingDraw then Continue;
+    Any := True;
+    WI.PendingDraw := False;
+    if (WI.LCLForm = nil) or (WI.LCLForm.Width <= 0) or
+       (WI.LCLForm.Height <= 0) then
     begin
-      Any := True;
-      WI.PendingDraw := False;
-      if (WI.LCLForm = nil) or (WI.LCLForm.Width <= 0) or
-         (WI.LCLForm.Height <= 0) then Continue;
+      PartialOK := False;
+      Continue;
+    end;
+      OldW := 0;
+      OldH := 0;
+      if WI.Image <> nil then
+      begin
+        OldW := WI.Image.Width;
+        OldH := WI.Image.Height;
+      end;
       UpdateControlLazImageAndCanvas(WI.Image, WI.Canvas,
         WI.LCLForm.Width, WI.LCLForm.Height, clfBGRA32);
       if (WI.Image = nil) or (WI.Canvas = nil) then Continue;
       { Collect rectangles of controls marked dirty by LCL InvalidateRect.
         When the form has no OnPaint and no palette rebuild is pending, only
         those rectangles need repainting; blitting all 40 cached control
-        images on every timer tick is the main cost on ARM. }
+        images on every timer tick is the main cost on ARM.  A freshly
+        created or resized image (OldW/OldH mismatch) holds no previous
+        frame yet, so it needs one full render to seed it. }
       DirtyCount := 0;
       SetLength(DirtyRects, 0);
-      if (DRExtraComposePasses = 0) and
+      if (OldW = WI.Image.Width) and (OldH = WI.Image.Height) and
+         (DRExtraComposePasses = 0) and
          (not CDForceDrawAllControlBackgrounds) and
          (WI.LCLForm.OnPaint = nil) then
       begin
@@ -2872,14 +3718,67 @@ begin
                 WI.Image.Width, WI.Image.Height);
           end;
       end;
+      if (OldW <> WI.Image.Width) or (OldH <> WI.Image.Height) then
+        PartialOK := False;
+      if DRProfEnabled then ProfT0 := DRNowUs;
       if DirtyCount > 0 then
+      begin
         RenderFormDirty(WI.Image, WI.Canvas, WI.LCLForm,
-          Copy(DirtyRects, 0, DirtyCount))
+          Copy(DirtyRects, 0, DirtyCount));
+        if DRProfEnabled then
+        begin
+          Inc(DRProfDirtyUs, DRNowUs - ProfT0);
+          Inc(DRProfDirtyN);
+        end;
+        { Screen-space rectangles for the partial compose path. }
+        ClientTop := WI.Top + WI.MenuHeight;
+        for J := 0 to DirtyCount - 1 do
+        begin
+          R := Bounds(WI.Left + DirtyRects[J].Left,
+            ClientTop + DirtyRects[J].Top,
+            DirtyRects[J].Right - DirtyRects[J].Left,
+            DirtyRects[J].Bottom - DirtyRects[J].Top);
+          if SDCount >= Length(SDirty) then
+            SetLength(SDirty, Max(16, SDCount * 2));
+          SDirty[SDCount] := R;
+          Inc(SDCount);
+        end;
+      end
       else
+      begin
         RenderForm(WI.Image, WI.Canvas, WI.LCLForm);
+        if DRProfEnabled then
+        begin
+          Inc(DRProfFullUs, DRNowUs - ProfT0);
+          Inc(DRProfFullN);
+        end;
+        { A full form render repaints the whole client image (used for forms
+          with an OnPaint handler, e.g. popup menus whose hover highlight
+          changes the entire list).  The changed screen region is therefore
+          the whole client rectangle. }
+        ClientTop := WI.Top + WI.MenuHeight;
+        R := Rect(WI.Left, ClientTop, WI.Left + WI.Image.Width,
+          ClientTop + WI.Image.Height);
+        if SDCount >= Length(SDirty) then
+          SetLength(SDirty, Max(16, SDCount * 2));
+        SDirty[SDCount] := R;
+        Inc(SDCount);
+      end;
+  end;
+  if not Any then
+  begin
+    if DRProfEnabled then DRProfFlush;
+    Exit;
+  end;
+  if PartialOK and (SDCount > 0) then
+  begin
+    if DRComposeDirty(SDirty, SDCount) then
+    begin
+      FNeedRepaint := False;
+      Exit;
     end;
   end;
-  if not Any then Exit;
+  FNeedFullCompose := False;
   FNeedRepaint := False;
   DRComposeAndPresent;
   DRMSuppressFullUntil := GetTickCount64 + CURSOR_PRIORITY_MS;
@@ -2892,7 +3791,7 @@ begin
     Dec(DRExtraComposePasses);
     if DRExtraComposePasses = 0 then
       CDForceDrawAllControlBackgrounds := False;
-    FNeedRepaint := True;
+    DRRequestFullRepaint;
     for I := 0 to FWindowList.Count - 1 do
     begin
       WI := TDRMWindowInfo(FWindowList[I]);
@@ -2910,6 +3809,7 @@ end;
 
 procedure TCDWidgetSet.BackendCreate;
 begin
+  DRProfOn;
   if Application.ApplicationType = atDefault then
     Application.ApplicationType := atDesktop;
   if Application.LayoutAdjustmentPolicy = lapDefault then
@@ -2955,7 +3855,7 @@ begin
   FPointerX := DRMPointerX;
   FPointerY := DRMPointerY;
   FMousePresent := DRMInputHasMouse;
-  FNeedRepaint := True;
+  DRRequestFullRepaint;
 end;
 
 procedure TCDWidgetSet.BackendDestroy;
@@ -3017,7 +3917,7 @@ begin
       WriteLn(StdErr, 'DRM input: mouse attached, cursor shown')
     else
       WriteLn(StdErr, 'DRM input: no mouse, cursor hidden');
-    FNeedRepaint := True;
+    DRRequestFullRepaint;
   end;
   DRHandleInput;
   DRPaintAllPending;
@@ -3083,6 +3983,7 @@ begin
       Fire[I].Func();
 
   DRPaintAllPending;
+  if DRProfEnabled then DRProfFlush;
 end;
 
 procedure TCDWidgetSet.AppTerminate;
@@ -3122,7 +4023,7 @@ begin
     if (WI <> nil) and (WI.DecorHeight > 0) then
     begin
       WI.Title := ATitle;
-      FNeedRepaint := True;
+      DRRequestFullRepaint;
     end;
   end;
 end;

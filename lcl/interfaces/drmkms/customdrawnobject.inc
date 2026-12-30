@@ -150,6 +150,8 @@ begin
 
   CDWidgetSet := Self;
   FTerminating := False;
+  { Assume NumLock on until an actual KEY_NUMLOCK event updates it. }
+  FNumLocked := True;
   DefaultFontSize := 10;
 
   ActivityClassName := 'com/pascal/lcltest/LCLActivity';

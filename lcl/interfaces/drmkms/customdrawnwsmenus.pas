@@ -78,16 +78,27 @@ implementation
 uses
   StdCtrls, ExtCtrls, LCLIntf, customdrawndrawers;
 
-const
-  { Menu surfaces use one low-saturation highlight so the caption stays
-    readable. clHighlight is not usable here: the customdrawn theme owns
-    no real system palette and resolves it to a saturated blue. }
-  CDMenuBackColor = $00FFFFFF;   // popup item background
-  { TColor is $00BBGGRR, not $00RRGGBB: the literal for #CCE8FF is
-    $00FFE8CC. Writing $00CCE8FF asks for #FFE8CC, a peach that does not
-    match the menu bar's own hover colour. }
-  CDMenuHotBackColor = $00FFE8CC; // hover background, #CCE8FF
-  CDMenuTextColor = $00000000;   // caption colour, normal and hover
+{ Pop-up colours must come from the active drawer palette. These forms are
+  shared by the main-menu drop-downs and the combobox pick list; with the
+  old fixed constants ($00FFFFFF / $00FFE8CC / black) both stayed white
+  while the rest of the window followed a dark palette, and because the
+  drawer re-applies Palette.WindowText as the item font colour the captions
+  ended up light-on-white. Reading the palette at popup time keeps every
+  preset (and runtime switching) consistent with the menu bar itself. }
+function CDMenuPopupBackColor: TColor;
+begin
+  Result := GetDefaultDrawer().FallbackPalette.Menu;
+end;
+
+function CDMenuPopupHotColor: TColor;
+begin
+  Result := GetDefaultDrawer().FallbackPalette.MenuHighlight;
+end;
+
+function CDMenuPopupTextColor: TColor;
+begin
+  Result := GetDefaultDrawer().FallbackPalette.MenuText;
+end;
 
 type
   TCDPopUpMenuForm = class(TForm)
@@ -95,31 +106,138 @@ type
     Items: array of TStaticText;
     Frame: TPanel;
     LCLMenu: TPopUpMenu;
+    FHotIndex: Integer;
+    procedure UpdateHot(AIndex: Integer);
+    procedure HandleKeyDown(Sender: TObject; var Key: Word;
+      Shift: TShiftState);
     procedure HandleItemClick(ASender: TObject);
     procedure HandleItemMouseMove(ASender: TObject; Shift: TShiftState;
       X, Y: Integer);
   end;
 
-procedure TCDPopUpMenuForm.HandleItemMouseMove(ASender: TObject;
-  Shift: TShiftState; X, Y: Integer);
+{ True when AKey (a VK_A..VK_Z / VK_0..VK_9 virtual key) is the character
+  marked with '&' in ACaption.  '&&' is a literal ampersand and ignored,
+  matching DeleteAmpersands in lclproc. }
+function CDMenuAccelMatches(const ACaption: string; AKey: Word): Boolean;
+var
+  Cap: string;
+  Pos: Integer;
+  Want: Char;
+begin
+  Result := False;
+  if (AKey >= VK_A) and (AKey <= VK_Z) then
+    Want := Chr(Ord('A') + (AKey - VK_A))
+  else if (AKey >= VK_0) and (AKey <= VK_9) then
+    Want := Chr(Ord('0') + (AKey - VK_0))
+  else
+    Exit;
+  Cap := ACaption;
+  Pos := DeleteAmpersands(Cap);
+  if (Pos <= 0) or (Pos > Length(Cap)) then Exit;
+  Result := UpCase(Cap[Pos]) = Want;
+end;
+
+procedure TCDPopUpMenuForm.UpdateHot(AIndex: Integer);
 var
   i: Integer;
-  IsHot: Boolean;
+  lEnabled: Boolean;
 begin
-  { The entries are plain TStaticText (they only need a caption and a
-    click), so nothing highlights them on hover. Repaint the hovered entry
-    with the selection colours and the rest with the popup background --
-    drop-downs and menus must react to the mouse. }
+  if (AIndex < 0) or (AIndex > High(Items)) then
+    AIndex := -1
+  else
+  begin
+    lEnabled := True;
+    if (LCLMenu <> nil) and (AIndex < LCLMenu.Items.Count) then
+      lEnabled := LCLMenu.Items[AIndex].Enabled;
+    if not lEnabled then AIndex := -1;
+  end;
+  if FHotIndex = AIndex then Exit;
+  FHotIndex := AIndex;
   for i := 0 to High(Items) do
   begin
     if Items[i] = nil then Continue;
-    IsHot := Items[i] = ASender;
-    if IsHot then
-      Items[i].Color := CDMenuHotBackColor
+    if i = FHotIndex then
+      Items[i].Color := CDMenuPopupHotColor
     else
-      Items[i].Color := CDMenuBackColor;
-    Items[i].Font.Color := CDMenuTextColor;
+      Items[i].Color := CDMenuPopupBackColor;
+    Items[i].Font.Color := CDMenuPopupTextColor;
   end;
+end;
+
+procedure TCDPopUpMenuForm.HandleKeyDown(Sender: TObject; var Key: Word;
+  Shift: TShiftState);
+var
+  i, lIdx, lCount: Integer;
+  function EnabledAt(AIdx: Integer): Boolean;
+  begin
+    Result := (AIdx >= 0) and (AIdx <= High(Items)) and (Items[AIdx] <> nil);
+    if Result and (LCLMenu <> nil) and (AIdx < LCLMenu.Items.Count) then
+      Result := LCLMenu.Items[AIdx].Enabled;
+  end;
+begin
+  if (Items = nil) or (Length(Items) = 0) then Exit;
+  case Key of
+    VK_ESCAPE:
+      begin
+        Key := 0;
+        Close;
+        Exit;
+      end;
+    VK_RETURN:
+      begin
+        Key := 0;
+        if (FHotIndex >= 0) and EnabledAt(FHotIndex) then
+          HandleItemClick(Items[FHotIndex]);
+        Exit;
+      end;
+    VK_DOWN:
+      begin
+        Key := 0;
+        lCount := Length(Items);
+        lIdx := FHotIndex;
+        for i := 1 to lCount do
+        begin
+          Inc(lIdx);
+          if lIdx > High(Items) then lIdx := 0;
+          if EnabledAt(lIdx) then Break;
+        end;
+        if EnabledAt(lIdx) then UpdateHot(lIdx);
+      end;
+    VK_UP:
+      begin
+        Key := 0;
+        lCount := Length(Items);
+        lIdx := FHotIndex;
+        for i := 1 to lCount do
+        begin
+          Dec(lIdx);
+          if lIdx < 0 then lIdx := High(Items);
+          if EnabledAt(lIdx) then Break;
+        end;
+        if EnabledAt(lIdx) then UpdateHot(lIdx);
+      end;
+  end;
+  { Letter / digit mnemonics inside an open drop-down activate the matching
+    entry directly, as native menus do. }
+  if Key = 0 then Exit;
+  for i := 0 to High(Items) do
+    if EnabledAt(i) and (LCLMenu <> nil) and (i < LCLMenu.Items.Count)
+       and CDMenuAccelMatches(LCLMenu.Items[i].Caption, Key) then
+    begin
+      Key := 0;
+      HandleItemClick(Items[i]);
+      Exit;
+    end;
+end;
+
+procedure TCDPopUpMenuForm.HandleItemMouseMove(ASender: TObject;
+  Shift: TShiftState; X, Y: Integer);
+begin
+  { Repaint the hovered entry with the selection colours and the rest with
+    the popup background.  Keyboard navigation goes through UpdateHot so the
+    mouse and the keyboard share one highlight state. }
+  if ASender is TStaticText then
+    UpdateHot(TStaticText(ASender).Tag);
 end;
 
 procedure TCDPopUpMenuForm.HandleItemClick(ASender: TObject);
@@ -240,14 +358,18 @@ begin
   CurCDPopUpMenu := TCDPopUpMenuForm.CreateNew(nil);
   CDPopUpMenus.Add(CurCDPopUpMenu);
   CurCDPopUpMenu.LCLMenu := APopupMenu;
-  { The menu bar is drawn with the form font, so the drop-downs must use it
-    too. TStaticText otherwise falls back to the LCL default font and every
-    item comes out one size smaller than the bar that opened it. }
+  CurCDPopUpMenu.FHotIndex := -1;
+  CurCDPopUpMenu.KeyPreview := True;
+  CurCDPopUpMenu.OnKeyDown := @CurCDPopUpMenu.HandleKeyDown;
+  { The menu bar (DRDrawMenuBar) draws its captions at 11 pt.  The drop-down
+    entries must use the same size: taking the form font (14 pt in the demo)
+    made every popup entry visibly larger than the bar that opened it. }
   MenuFont := TFont.Create;
   if Application.MainForm <> nil then
     MenuFont.Assign(Application.MainForm.Font)
   else
     MenuFont.Assign(Screen.MenuFont);
+  MenuFont.Size := 11;
   { BorderStyle=bsNone tells OS-decorating backends (X11, Win32) not
     to wrap the popup in a sizeable / titled window frame. The LCL
     default of bsSizeable is what shipped previously, producing
@@ -260,7 +382,7 @@ begin
   CurCDPopUpMenu.Frame.BevelOuter := bvRaised;
   CurCDPopUpMenu.Frame.BevelWidth := BorderPx;
   CurCDPopUpMenu.Frame.Caption := '';
-  CurCDPopUpMenu.Frame.Color := CDMenuBackColor;
+  CurCDPopUpMenu.Frame.Color := CDMenuPopupBackColor;
   CurCDPopUpMenu.Left := X;
   CurCDPopUpMenu.Top := Y;
   ItemHeight := Abs(MenuFont.Height) + 6;
@@ -311,9 +433,9 @@ begin
       transparent; the hover highlight needs that. }
     CurItem.Transparent := False;
     CurItem.ParentColor := False;
-    CurItem.Color := CDMenuBackColor;
+    CurItem.Color := CDMenuPopupBackColor;
     CurItem.Font.Assign(MenuFont);
-    CurItem.Font.Color := CDMenuTextColor;
+    CurItem.Font.Color := CDMenuPopupTextColor;
     CurWidth := Meas.Canvas.TextWidth(CurItem.Caption) + 18;
     if CurWidth <= 18 then
       CurWidth := UTF8Length(CurItem.Caption) * Abs(MenuFont.Height) + 16;

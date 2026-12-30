@@ -1620,7 +1620,12 @@ var
 begin
   if not WSCheckHandleAllocated(ACustomEdit, 'SetSelText') then Exit;
   lCDControl := TCDIntfEdit(TCDWinControl(ACustomEdit.Handle).CDControl);
-  if (lCDControl <> nil) and lCDControl.MultiLine then
+  { Route single-line edits through DoSetSelText as well: the inherited
+    TWSCustomEdit.SetSelText fallback rewrote Text/SelStart but left
+    SelLength untouched, so replacing or clearing part of a line left a
+    stale selection range behind. DoSetSelText handles both single-line
+    (line breaks stripped) and multiline edits and resets the selection. }
+  if lCDControl <> nil then
     lCDControl.DoSetSelText(NewSelText)
   else
     inherited SetSelText(ACustomEdit, NewSelText);

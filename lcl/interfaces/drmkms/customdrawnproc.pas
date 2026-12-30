@@ -696,6 +696,7 @@ var
   lGroupPoints: Integer;
   lGroupAscent, lGroupDescent: Integer;
   lGroupCaptionMiddle: Integer;
+  lGroupCaptionW: Integer;
   lCaptionFont: TFont;
   lClipRect, lParentClipRect: TRect;
   lBlitDest: TRect;
@@ -857,7 +858,13 @@ begin
         lCaptionFont.Assign(lWinControl.Font);
         lCaptionFont.Height := -CDGroupCaptionHeight(lWinControl.Font);
         lControlStateEx.Font := lCaptionFont;
-        lControlStateEx.Caption := lWinControl.Caption;
+        { Leave the cached control image caption-free: the title straddles the
+          frame line and is painted on the form canvas below. Drawing it here
+          too left stale glyphs behind the notch whenever the notch/erase
+          width disagreed with the cached text extent, which showed up as a
+          doubled last character after a partial repaint (e.g. closing a
+          ComboBox drop-down). }
+        lControlStateEx.Caption := '';
         lControlStateEx.ParentRGBColor := lWinControl.GetRGBColorResolvingParent();
         { TCDControlStateEx's fields are plain data with no setter linkage:
           DrawGroupBox fills the background with FPParentRGBColor, which
@@ -963,8 +970,14 @@ begin
         ACanvas.Brush.Style := bsSolid;
         ACanvas.Brush.FPColor :=
           TColorToFPColor(lWinControl.GetRGBColorResolvingParent());
-        ACanvas.Rectangle(Bounds(3, 0,
-          UTF8Length(lWinControl.Caption) * lGroupPoints + 12,
+        { Erase width must cover the measured caption: CJK glyphs advance
+          wider than lGroupPoints, so the old UTF8Length * point-size estimate
+          cut off the tail of the last character and left the frame line
+          crossing it. }
+        lGroupCaptionW := CDWLTextWidthOf(lFontPath, lGroupPoints, lWinControl.Caption);
+        if lGroupCaptionW <= 0 then
+          lGroupCaptionW := UTF8Length(lWinControl.Caption) * lGroupPoints;
+        ACanvas.Rectangle(Bounds(3, 0, lGroupCaptionW + 12,
           lGroupCaptionMiddle * 2));
         ACanvas.Brush.Style := bsClear;
         { Resolve the symbolic colour through the widgetset so group captions
@@ -2067,12 +2080,21 @@ begin
     // ToDo: Ignore alpha blended controls
 
     // Basic case: alClient, but watch out for borders!!!
+    // An alClient child does not necessarily fill the whole parent: containers
+    // like TToolBar (WrapButtons) or controls with aligned siblings only give
+    // it the remaining area. Skipping the parent then loses every graphic
+    // child painted by the parent (e.g. TToolButton icons). Only skip when the
+    // child really covers the complete client area.
     if (lWinChild.Align = alClient) and
       (lWinChild.BorderSpacing.Around = 0) and
       (lWinChild.BorderSpacing.Bottom = 0) and
       (lWinChild.BorderSpacing.Left = 0) and
       (lWinChild.BorderSpacing.Right = 0) and
-      (lWinChild.BorderSpacing.Top = 0) then Exit(False);
+      (lWinChild.BorderSpacing.Top = 0) and
+      (lWinChild.Left <= 0) and (lWinChild.Top <= 0) and
+      (lWinChild.Left + lWinChild.Width >= FWinControl.ClientWidth) and
+      (lWinChild.Top + lWinChild.Height >= FWinControl.ClientHeight) then
+      Exit(False);
 
     // Another case: coordinates match
     if (lWinChild.Left = 0) and (lWinChild.Top = 0) and

@@ -143,6 +143,14 @@ type
       otherwise closing a dialog also clicks the button behind it. }
     FPressedWI:       TDRMWindowInfo;
     FNeedRepaint:     Boolean;
+    { Set by structural repaint requests (window geometry or chrome,
+      overlays, theme switch).  Cleared by a full composition; while set,
+      DRPaintAllPending must not take the partial dirty-rect compose. }
+    FNeedFullCompose: Boolean;
+    { Screen rectangles queued for a clipped recompose of window chrome
+      (window drag, menu-bar hover).  Consumed by the next paint pass. }
+    FRegionRects:     array of TRect;
+    FRegionCompose:   Boolean;
     { Clean composited frame without the software cursor and the state
       needed for the cursor-only fast path: a plain mouse move repaints
       just the old/new cursor boxes instead of composing and copying the
@@ -184,6 +192,12 @@ type
     function  DRMenuBarItemAt(WI: TDRMWindowInfo; X, Y: LongInt): Integer;
     procedure DRPopupSubMenu(AMenuItem: TMenuItem; X, Y: LongInt);
     procedure DRMenuForwardClick(Sender: TObject);
+    { Keyboard support for the self-drawn main menu: Alt+<mnemonic> opens
+      or switches top-level menus, Left/Right move between them while a
+      drop-down is open, Esc closes it.  Returns True when the key was
+      consumed. }
+    function  DRHandleMenuKey(WI: TDRMWindowInfo; AKey: Word): Boolean;
+    function  DRMenuOwnerWindow: TDRMWindowInfo;
     { Pop-up windows (menu drop-downs, combobox lists) are TCDPopUpMenuForm
       instances created by TCDWSPopupMenu.Popup; the class lives in the
       implementation of CustomDrawnWSMenus, so they are recognised here by
@@ -195,6 +209,15 @@ type
     procedure DRClosePopups;
     procedure DRComposeAndPresent;
     function  DRPresentCursorMove: Boolean;
+    { Ask for a repaint that needs the full composer (window moved/resized,
+      chrome changed, overlay toggled, theme switched, ...). }
+    procedure DRRequestFullRepaint;
+    function  DRComposeDirty(const ARects: array of TRect;
+      ACount: Integer): Boolean;
+    { Queue a screen rectangle whose chrome/content must be recomposed
+      without a full-frame pass (window drag, menu-bar hover). }
+    procedure DRAddRegionRect(const R: TRect);
+    function  DRComposeRectsClipped: Boolean;
     function  DRFindFormWindowInfo(LCLCtrl: TWinControl): TDRMWindowInfo;
     function  DRWindowAt(X, Y: LongInt): TDRMWindowInfo;
     function  DRResizeEdgesAt(WI: TDRMWindowInfo; X, Y: LongInt): LongWord;
@@ -435,7 +458,7 @@ var
 begin
   if (CDWidgetSet = nil) or (CDWidgetSet.FWindowList = nil) then Exit;
   CDForceDrawAllControlBackgrounds := True;
-  CDWidgetSet.FNeedRepaint := True;
+  CDWidgetSet.DRRequestFullRepaint;
   for i := 0 to CDWidgetSet.FWindowList.Count - 1 do
   begin
     WI := TDRMWindowInfo(CDWidgetSet.FWindowList.Items[i]);

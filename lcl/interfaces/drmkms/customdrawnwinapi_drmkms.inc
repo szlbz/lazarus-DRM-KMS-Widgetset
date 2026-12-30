@@ -46,7 +46,31 @@ end;
 
 function CDWLFindAnyFont: string;
 
-  function FirstTtfIn(const Dir: string): string;
+  { True when the face really maps a CJK ideograph (U+4E00). A machine may
+    carry an alphabet-only package (e.g. DejaVu in .../truetype/dejavu) next
+    to a copied CJK font; picking the first .ttf in scan order then yields a
+    face without Chinese glyphs and all CJK text renders blank. }
+  function TtfHasCjk(const APath: string): Boolean;
+  var
+    TestFont: TFreeTypeFont;
+  begin
+    Result := False;
+    if (APath = '') or (LowerCase(ExtractFileExt(APath)) <> '.ttf') then Exit;
+    TestFont := TFreeTypeFont.Create;
+    try
+      try
+        TestFont.Name := APath;
+        TestFont.SizeInPoints := 12;
+        Result := TestFont.CharIndex[$4E00] <> 0;
+      except
+        Result := False;
+      end;
+    finally
+      TestFont.Free;
+    end;
+  end;
+
+  function FirstTtfIn(const Dir: string; ARequireCjk: Boolean): string;
   var
     SR: TSearchRec;
     R, I: Integer;
@@ -61,11 +85,16 @@ function CDWLFindAnyFont: string;
     if R = 0 then
     begin
       try
-        Result := Base + SR.Name;
+        repeat
+          if (not ARequireCjk) or TtfHasCjk(Base + SR.Name) then
+          begin
+            Result := Base + SR.Name;
+            Exit;
+          end;
+        until FindNext(SR) <> 0;
       finally
         FindClose(SR);
       end;
-      Exit;
     end;
     { ... then recurse into the subdirectories in sorted order.  Users
       typically drop fonts into /usr/share/fonts/truetype/manual/ or
@@ -87,7 +116,7 @@ function CDWLFindAnyFont: string;
     end;
     for I := 0 to SubDirs.Count - 1 do
     begin
-      Result := FirstTtfIn(Base + SubDirs[I]);
+      Result := FirstTtfIn(Base + SubDirs[I], ARequireCjk);
       if Result <> '' then Break;
     end;
   end;
@@ -131,9 +160,18 @@ begin
   C := CDWLFcMatch('sans:fontformat=TrueType');
   if (C <> '') and (LowerCase(ExtractFileExt(C)) = '.ttf') then
     Exit(C);
+  { Prefer a .ttf that actually carries CJK glyphs, so an alphabet-only
+    package in an earlier directory cannot mask a CJK font installed in a
+    later one. Only when no CJK-capable .ttf exists anywhere fall back to
+    the first .ttf found (previous behaviour). }
   for i := 0 to High(ScanDirs) do
   begin
-    C := FirstTtfIn(ScanDirs[i]);
+    C := FirstTtfIn(ScanDirs[i], True);
+    if C <> '' then Exit(C);
+  end;
+  for i := 0 to High(ScanDirs) do
+  begin
+    C := FirstTtfIn(ScanDirs[i], False);
     if C <> '' then Exit(C);
   end;
   Result := '';
@@ -1154,6 +1192,9 @@ var
   Drawer: TIntfFreeTypeDrawer;
   MainFont, AsciiFont: TFreeTypeFont;
   SplitLatin: Boolean;
+  Raw: TRawImage;
+  Temp, DstImg: TLazIntfImage;
+  TxtW, Asc, Desc, Bl, Bt, Br, Bb, Al, At, Ar, Ab, Row: Integer;
 begin
   if (S = '') or (AMainFontPath = '') or (ACanvas.Image = nil) then Exit;
   { Grayscale antialiasing instead of ClearType: the subpixel rasterizer
@@ -1163,6 +1204,65 @@ begin
     glyphs correctly and is visually indistinguishable at UI sizes. }
   MainFont := CDWLGetMainFontFor(AMainFontPath, APointSize);
   if MainFont = nil then Exit;
+  if DRClipOn then
+  begin
+    { Clipped text (window drag / menu-bar hover compose): rasterise into a
+      small temporary image holding the destination pixels inside the clip
+      rectangle, so glyphs are only blended where they remain visible. }
+    TxtW := CDWLTextWidthOf(AMainFontPath, APointSize, S);
+    Asc := CDWLFontAscentOf(AMainFontPath, APointSize);
+    if Asc <= 0 then Asc := APointSize * 2;
+    Desc := CDWLFontLineHeightOf(AMainFontPath, APointSize) - Asc;
+    if Desc < 0 then Desc := 4;
+    Bl := X - 2;
+    Bt := Y - Asc - 2;
+    Br := X + TxtW + 4;
+    Bb := Y + Desc + 2;
+    Al := Bl;
+    if Al < DRClipL then Al := DRClipL;
+    At := Bt;
+    if At < DRClipT then At := DRClipT;
+    Ar := Br;
+    if Ar > DRClipR then Ar := DRClipR;
+    Ab := Bb;
+    if Ab > DRClipB then Ab := DRClipB;
+    DstImg := TLazIntfImage(ACanvas.Image);
+    if Al < 0 then Al := 0;
+    if At < 0 then At := 0;
+    if Ar > DstImg.Width then Ar := DstImg.Width;
+    if Ab > DstImg.Height then Ab := DstImg.Height;
+    if (Al >= Ar) or (At >= Ab) then Exit;
+    Raw.Init;
+    Raw.Description.Init_BPP32_B8G8R8A8_BIO_TTB(Ar - Al, Ab - At);
+    Raw.CreateData(True);
+    Temp := TLazIntfImage.Create(Raw, True);
+    try
+      for Row := At to Ab - 1 do
+        Move(PByte(PtrUInt(DstImg.GetDataLineStart(Row)) + PtrUInt(Al) * 4)^,
+          PByte(Temp.GetDataLineStart(Row - At))^, (Ar - Al) * 4);
+      Drawer := TIntfFreeTypeDrawer.Create(Temp);
+      try
+        SplitLatin := CDWLFontIsCJKFirst(MainFont);
+        AsciiFont := nil;
+        if SplitLatin then
+        begin
+          AsciiFont := CDWLGetAsciiFontFor(APointSize);
+          SplitLatin := AsciiFont <> nil;
+        end;
+        CDWLDrawTextRuns(Drawer, X - Al, Y - At, S, MainFont, AsciiFont,
+          AColor, SplitLatin);
+      finally
+        Drawer.Free;
+      end;
+      for Row := At to Ab - 1 do
+        Move(PByte(Temp.GetDataLineStart(Row - At))^,
+          PByte(PtrUInt(DstImg.GetDataLineStart(Row)) + PtrUInt(Al) * 4)^,
+          (Ar - Al) * 4);
+    finally
+      Temp.Free;
+    end;
+    Exit;
+  end;
   Drawer := TIntfFreeTypeDrawer.Create(TLazIntfImage(ACanvas.Image));
   try
     SplitLatin := CDWLFontIsCJKFirst(MainFont);
@@ -1638,7 +1738,7 @@ begin
           WI.LCLForm.SetBounds(0, WI.DecorHeight + WI.MenuHeight,
             DRM.Width, DRM.Height - WI.DecorHeight - WI.MenuHeight);
         WI.PendingDraw := True;
-        CDWidgetset.FNeedRepaint := True;
+        CDWidgetset.DRRequestFullRepaint;
       end;
 
     SW_RESTORE, SW_SHOWNORMAL:
@@ -1653,14 +1753,14 @@ begin
         WI.LCLForm.SetBounds(WI.SavedLeft, WI.SavedTop,
           WI.SavedWidth, WI.SavedHeight);
         WI.PendingDraw := True;
-        CDWidgetset.FNeedRepaint := True;
+        CDWidgetset.DRRequestFullRepaint;
       end;
 
     SW_MINIMIZE:
       begin
         WI.Minimized := True;
         WI.Visible := False;
-        CDWidgetset.FNeedRepaint := True;
+        CDWidgetset.DRRequestFullRepaint;
       end;
   end;
 end;

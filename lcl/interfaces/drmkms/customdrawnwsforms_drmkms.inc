@@ -63,6 +63,24 @@ begin
     DRAdjustingWindow := True;
     try
       WI.LCLForm.SetBounds(WI.LCLForm.Left, WI.LCLForm.Top, W, H);
+      { A form designed for a larger desktop keeps its original Left after
+        being shrunk to the panel width; its right edge would stay off-screen
+        forever.  Re-anchor at the left edge once it fills the panel. }
+      if (W >= SW) and (WI.LCLForm.Left > 0) then
+      begin
+        WI.LCLForm.Left := 0;
+        WI.Left := 0;
+      end;
+      { Likewise lift the window so its bottom strip is not cut off when it
+        was shrunk to the available panel height. }
+      { WI.Top is the top of the menu strip; the caption sits DecorHeight
+        above it and the client MenuHeight below it. }
+      if (H >= SH - WI.DecorHeight - WI.MenuHeight) and
+         (WI.LCLForm.Top + WI.MenuHeight + H > SH) then
+      begin
+        WI.LCLForm.Top := SH - WI.MenuHeight - H;
+        WI.Top := SH - WI.MenuHeight - H;
+      end;
     finally
       DRAdjustingWindow := False;
     end;
@@ -97,7 +115,7 @@ begin
   if (WI.Image = nil) or (WI.Canvas = nil) then Exit;
   RenderForm(WI.Image, WI.Canvas, WI.LCLForm);
   WI.PendingDraw := False;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
 end;
 
 class function TCDWSCustomForm.DoCreateHandle(const AWinControl: TWinControl;
@@ -143,7 +161,7 @@ begin
   WI.PendingDraw := True;
   CDWidgetset.FWindowList.Add(WI);
   CDWidgetset.FKeyboardFocus := WI;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
   WriteLn(StdErr, 'DRM window created: class=', F.ClassName,
     ' border=', Ord(F.BorderStyle), ' pos=', Ord(F.Position),
     ' client=', AWinControl.Left, ',', AWinControl.Top, ' ', WI.Left, ',',
@@ -179,7 +197,7 @@ begin
   Index := CDWidgetset.FWindowList.IndexOf(WI);
   if Index >= 0 then CDWidgetset.FWindowList.Delete(Index);
   WI.Free;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
 end;
 
 class procedure TCDWSCustomForm.SetBounds(const AWinControl: TWinControl;
@@ -195,7 +213,7 @@ begin
     strip, so the clamp has to run here as well as before painting. }
   DRAdjustWindow(WI);
   WI.PendingDraw := True;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
 end;
 
 class procedure TCDWSCustomForm.SetBorderIcons(const AForm: TCustomForm;
@@ -213,7 +231,7 @@ begin
   if AFormBorderStyle = bsNone then WI.DecorHeight := 0
   else WI.DecorHeight := DRM_CSD_HEIGHT;
   WI.PendingDraw := True;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
 end;
 
 class procedure TCDWSCustomForm.SetRealPopupParent(const ACustomForm: TCustomForm;
@@ -274,7 +292,7 @@ begin
     WI.PendingDraw := True;
     CDWidgetset.DRRaiseWindow(WI);
   end;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
 end;
 
 class function TCDWSCustomForm.GetText(const AWinControl: TWinControl;
@@ -299,7 +317,7 @@ class procedure TCDWSCustomForm.SetText(const AWinControl: TWinControl;
 begin
   if AWinControl.Handle = 0 then Exit;
   TDRMWindowInfo(AWinControl.Handle).Title := AText;
-  CDWidgetset.FNeedRepaint := True;
+  CDWidgetset.DRRequestFullRepaint;
 end;
 
 class function TCDWSCustomForm.GetClientBounds(const AWincontrol: TWinControl;

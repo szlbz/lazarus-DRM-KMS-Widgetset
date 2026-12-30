@@ -2107,6 +2107,26 @@ var
   lPoint: TPoint;
   lSize, lMeasureSize: TSize;
   lValue5, lValue11: Integer;
+  lTickStep, lTickX: Integer;
+  lMinTickGap: Double;
+
+  { Smallest "nice" step (1, 2, 5, 10, 20, 50, ...) which is >= ARequired. }
+  function NiceTickStep(ARequired: Integer): Integer;
+  var
+    lBase: Integer;
+  begin
+    Result := 1;
+    if ARequired <= 1 then Exit;
+    lBase := 1;
+    while lBase < ARequired do
+    begin
+      if lBase * 2 >= ARequired then Exit(lBase * 2);
+      if lBase * 5 >= ARequired then Exit(lBase * 5);
+      lBase := lBase * 10;
+    end;
+    Result := lBase;
+  end;
+
 begin
   lValue5 := DPIAdjustment(5);
   lValue11 := DPIAdjustment(11);
@@ -2147,27 +2167,37 @@ begin
   ADest.Rectangle(Bounds(lPoint.X, lPoint.Y, lSize.cx, lSize.cy));
   DrawSunkenFrame(ADest, lPoint, lSize);
 
-  // Draws the tickmarks and also the slider button
+  // Draws the tickmarks across the whole track, thinned to a minimum pixel
+  // gap so a large range (e.g. Max=100) is not rendered as a dense barcode.
   lTickmarkLeft := GetMeasures(TCDTRACKBAR_LEFT_SPACING);
   lTickmarkLeftFloat := lTickmarkLeft;
   lTickmarkTop := GetMeasures(TCDTRACKBAR_TOP_SPACING) + GetMeasures(TCDTRACKBAR_FRAME_HEIGHT)+5;
-  ADest.Pen.Style := psSolid;
-  for i := 0 to StepsCount - 1 do
+  if StepsCount > 0 then
   begin
-    ADest.Pen.Color := clBlack;
-    if csfHorizontal in AState then
-      ADest.Line(lTickmarkLeft, lTickmarkTop, lTickmarkLeft, lTickmarkTop+3)
-    else
-      ADest.Line(lTickmarkTop, lTickmarkLeft, lTickmarkTop+3, lTickmarkLeft);
+    lMinTickGap := DPIAdjustment(8);
+    lTickStep := 1;
+    if pStepWidth > 0 then
+      lTickStep := NiceTickStep(Ceil(lMinTickGap / pStepWidth));
+    ADest.Pen.Style := psSolid;
+    ADest.Pen.Color := Palette.WindowText;
+    for i := 0 to StepsCount - 1 do
+    begin
+      if (i mod lTickStep) <> 0 then Continue;
+      lTickX := Round(lTickmarkLeft + pStepWidth * i);
+      if csfHorizontal in AState then
+        ADest.Line(lTickX, lTickmarkTop, lTickX, lTickmarkTop+3)
+      else
+        ADest.Line(lTickmarkTop, lTickX, lTickmarkTop+3, lTickX);
+    end;
+  end;
 
-    // Draw the slider
-    if i = AStateEx.Position then
-      DrawSlider(ADest,
-        Point(lTickmarkLeft-lValue5, GetMeasures(TCDTRACKBAR_TOP_SPACING)-2),
-        Size(lValue11, GetMeasures(TCDTRACKBAR_FRAME_HEIGHT)+lValue5), AState);
-
-    lTickmarkLeftFloat := lTickmarkLeftFloat + pStepWidth;
-    lTickmarkLeft := Round(lTickmarkLeftFloat);
+  // Draws the slider on top of the ticks
+  if StepsCount > 0 then
+  begin
+    lTickX := Round(lTickmarkLeft + pStepWidth * AStateEx.Position);
+    DrawSlider(ADest,
+      Point(lTickX-lValue5, GetMeasures(TCDTRACKBAR_TOP_SPACING)-2),
+      Size(lValue11, GetMeasures(TCDTRACKBAR_FRAME_HEIGHT)+lValue5), AState);
   end;
 
   // Draw the focus

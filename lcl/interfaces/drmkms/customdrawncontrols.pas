@@ -2046,7 +2046,7 @@ begin
     SetCurrentLine(lTextLeft + lTextRight);
 
     // Correct the caret position
-    FEditState.CaretPos.X := Length(lTextLeft);
+    FEditState.CaretPos.X := UTF8Length(lTextLeft);
   end;
 
   DoClearSelection;
@@ -2441,7 +2441,11 @@ procedure TCDEdit.DoExit;
 begin
   FCaretTimer.Enabled := False;
   FEditState.CaretIsVisible := False;
-  DoClearSelection();
+  { Keep the selection when focus leaves the edit. Standard edit controls
+    (Win32/Qt/GTK) preserve the selected range while unfocused, so actions
+    that run after a button/menu took focus -- a "Copy" button reading
+    SelText, for example -- still see it. The next click, caret move or
+    key press collapses or replaces the selection as usual. }
   inherited DoExit;
 end;
 

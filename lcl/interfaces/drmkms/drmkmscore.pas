@@ -57,8 +57,12 @@ type
     Name: array[0..31] of AnsiChar;
   end;
 
+  { Pointer fields are __u64 in the kernel uapi (fixed 8 bytes on every
+    architecture).  On ILP32 (armv6/armv7/i386) PtrUInt is only 4 bytes and
+    shifted every following field of the record, so GETRESOURCES returned
+    zero counts and the DRM path fell back to /dev/fb0. }
   TDRMCardRes = record
-    FbIdPtr, CrtcIdPtr, ConnectorIdPtr, EncoderIdPtr: PtrUInt;
+    FbIdPtr, CrtcIdPtr, ConnectorIdPtr, EncoderIdPtr: cuint64;
     CountFbs, CountCrtcs, CountConnectors, CountEncoders: cuint32;
     MinWidth, MaxWidth, MinHeight, MaxHeight: cuint32;
   end;
@@ -69,7 +73,7 @@ type
   end;
 
   TDRMConnector = record
-    EncodersPtr, ModesPtr, PropsPtr, PropValuesPtr: PtrUInt;
+    EncodersPtr, ModesPtr, PropsPtr, PropValuesPtr: cuint64;
     CountModes, CountProps, CountEncoders: cuint32;
     EncoderId, ConnectorId, ConnectorType, ConnectorTypeId: cuint32;
     Connection, MmWidth, MmHeight, Subpixel: cuint32;
@@ -77,7 +81,7 @@ type
   end;
 
   TDRMCrtc = record
-    SetConnectorsPtr: PtrUInt;
+    SetConnectorsPtr: cuint64;
     CountConnectors: cuint32;
     CrtcId, FbId, X, Y, GammaSize, ModeValid: cuint32;
     Mode: TDRMModeInfo;
@@ -118,6 +122,11 @@ type
   TDRMDirtyFB = record
     FbId, Flags, Color, NumClips: cuint32;
     ClipsPtr: cuint64;
+  end;
+
+  { struct drm_clip_rect: x1,y1,x2,y2 as unsigned short. }
+  TDRMClipRect = record
+    X1, Y1, X2, Y2: cuint16;
   end;
 
   { fbdev structures from <linux/fb.h>.  All fields in fb_var_screeninfo
@@ -244,6 +253,10 @@ type
       buffer.  Used by the cursor-only fast path so mouse movement writes
       only a few kilobytes instead of the entire framebuffer. }
     procedure PresentRect(Src: PByte; SrcPitch, X, Y, AWidth, AHeight: LongInt);
+    { Notify the driver that a rectangle of the scanout buffer changed
+      (DRM_IOCTL_MODE_DIRTYFB with one clip).  No-op on the fbdev channel,
+      which needs no notification. }
+    procedure DirtyRect(X, Y, AWidth, AHeight: LongInt);
 
     property Width: LongInt read FWidth;
     property Height: LongInt read FHeight;
@@ -511,9 +524,9 @@ begin
   SetLength(ConnIds, Res.CountConnectors);
   SetLength(EncIds, Res.CountEncoders);
   SetLength(CrtcIds, Res.CountCrtcs);
-  Res.ConnectorIdPtr := PtrUInt(@ConnIds[0]);
-  Res.EncoderIdPtr := PtrUInt(@EncIds[0]);
-  Res.CrtcIdPtr := PtrUInt(@CrtcIds[0]);
+  Res.ConnectorIdPtr := cuint64(PtrUInt(@ConnIds[0]));
+  Res.EncoderIdPtr := cuint64(PtrUInt(@EncIds[0]));
+  Res.CrtcIdPtr := cuint64(PtrUInt(@CrtcIds[0]));
   if Ioctl(DRM_IOCTL_GETRESOURCES, @Res) < 0 then
   begin
     WriteLn(StdErr, 'DRM: ', FDevicePath,
@@ -541,9 +554,9 @@ begin
     Conn.PropsPtr := 0;
     Conn.PropValuesPtr := 0;
     SetLength(Modes, Conn.CountModes);
-    Conn.ModesPtr := PtrUInt(@Modes[0]);
+    Conn.ModesPtr := cuint64(PtrUInt(@Modes[0]));
     SetLength(ConnEncIds, Conn.CountEncoders);
-    Conn.EncodersPtr := PtrUInt(@ConnEncIds[0]);
+    Conn.EncodersPtr := cuint64(PtrUInt(@ConnEncIds[0]));
     if Ioctl(DRM_IOCTL_GETCONNECTOR, @Conn) < 0 then
     begin
       WriteLn(StdErr, 'DRM: GETCONNECTOR(2) failed errno=', fpgeterrno);
@@ -744,7 +757,7 @@ begin
   FillChar(Crtc, SizeOf(Crtc), 0);
   Crtc.CrtcId := FCrtcId;
   Crtc.FbId := FFbIds[0];
-  Crtc.SetConnectorsPtr := PtrUInt(@FConnectorId);
+  Crtc.SetConnectorsPtr := cuint64(PtrUInt(@FConnectorId));
   Crtc.CountConnectors := 1;
   Crtc.Mode := FMode;
   Crtc.ModeValid := 1;
@@ -816,29 +829,43 @@ begin
   end;
 end;
 
-procedure TDRMDevice.Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
+procedure TDRMDevice.DirtyRect(X, Y, AWidth, AHeight: LongInt);
 var
   Dirty: TDRMDirtyFB;
+  Clip: TDRMClipRect;
+begin
+  { A CPU memcpy into a dumb buffer is not enough on drivers that track
+    dirty state (vmwgfx in particular): without DIRTYFB the scanout keeps
+    showing the old buffer even though our own copy is correct.  The
+    cursor-only fast path calls this for its two tiny rectangles so such
+    drivers see the update too.  Report a failure once only so the log
+    stays usable on drivers that do not implement this ioctl. }
+  if FUseFB or FDirtyFailed or (FFbIds[0] = 0) then Exit;
+  if (X < 0) or (Y < 0) or (AWidth <= 0) or (AHeight <= 0) then Exit;
+  if X + AWidth > FWidth then AWidth := FWidth - X;
+  if Y + AHeight > FHeight then AHeight := FHeight - Y;
+  if (AWidth <= 0) or (AHeight <= 0) then Exit;
+  Clip.X1 := X;
+  Clip.Y1 := Y;
+  Clip.X2 := X + AWidth;
+  Clip.Y2 := Y + AHeight;
+  FillChar(Dirty, SizeOf(Dirty), 0);
+  Dirty.FbId := FFbIds[0];
+  Dirty.NumClips := 1;
+  Dirty.ClipsPtr := cuint64(PtrUInt(@Clip));
+  if Ioctl(DRM_IOCTL_MODE_DIRTYFB, @Dirty) < 0 then
+  begin
+    FDirtyFailed := True;
+    WriteLn(StdErr, 'DRM: DIRTYFB failed errno=', fpgeterrno,
+      ' - front-buffer updates may not reach the display');
+  end;
+end;
+
+procedure TDRMDevice.Present(Src: PByte; SrcPitch, AWidth, AHeight: LongInt);
 begin
   PresentRect(Src, SrcPitch, 0, 0, AWidth, AHeight);
   if FUseFB then Exit;
-
-  { A CPU memcpy into a dumb buffer is not enough on drivers that track
-    dirty state (vmwgfx in particular): without DIRTYFB the scanout keeps
-    showing the old/black buffer even though our own copy is correct.
-    num_clips=0 means "whole framebuffer".  Report a failure once only so
-    the log stays usable on drivers that do not implement this ioctl. }
-  if not FDirtyFailed then
-  begin
-    FillChar(Dirty, SizeOf(Dirty), 0);
-    Dirty.FbId := FFbIds[0];
-    if Ioctl(DRM_IOCTL_MODE_DIRTYFB, @Dirty) < 0 then
-    begin
-      FDirtyFailed := True;
-      WriteLn(StdErr, 'DRM: DIRTYFB failed errno=', fpgeterrno,
-        ' - front-buffer updates may not reach the display');
-    end;
-  end;
+  DirtyRect(0, 0, AWidth, AHeight);
 end;
 
 function DRMActive: Boolean;
